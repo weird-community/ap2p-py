@@ -10,7 +10,7 @@ fi
 
 CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
 RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
-MAP_FLAGS="--remap-path-prefix=${HOME}=/build --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup --remap-path-prefix=${RUST_ROOT}=/src"
+MAP_FLAGS="--remap-path-prefix=${HOME}=/build --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup --remap-path-prefix=${RUST_ROOT}=/src --cfg curve25519_dalek_backend=\"serial\""
 export RUSTFLAGS="${MAP_FLAGS} ${RUSTFLAGS:-}"
 
 echo "1) Building ap2p-ffi (release, path-remapped) from ${RUST_ROOT}..."

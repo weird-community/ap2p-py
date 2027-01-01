@@ -664,15 +664,25 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_dispose() != 60347:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_export_cursors_json() != 47675:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_import_cursors_json() != 63332:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_for_json() != 59212:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_items_for_json() != 6427:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_json() != 15122:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_open_blob_in_bucket_json() != 51121:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_poll_targets_for_json() != 26341:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_poll_targets_json() != 64842:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_redacted_string() != 38830:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_set_cursor_for() != 20746:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_ap2p_ffi_checksum_method_ffimediaepochkey_derive_step_key() != 15033:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -762,6 +772,8 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_dispose() != 26911:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_drain_pending_commands_json() != 47755:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_enable_media() != 22297:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_export_revocations_into() != 15363:
@@ -786,7 +798,11 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_media_rtc_policy() != 4432:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_public_keys_json() != 40203:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_safety_number() != 33836:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_transport() != 37321:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_pin_root() != 63480:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -805,6 +821,10 @@ def _uniffi_check_api_checksums(lib):
     if lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_self_delegation_usable() != 11546:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_self_peer_id() != 40286:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_binary_to_json() != 31727:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_json_to_json() != 13897:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_media_signal_json() != 5523:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -927,6 +947,10 @@ def _uniffi_check_api_checksums(lib):
     if lib.uniffi_ap2p_ffi_checksum_constructor_ffiephemeralroomkem_from_seed() != 26431:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_ap2p_ffi_checksum_constructor_ffiephemeralroomkem_generate() != 64879:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_key_seeds() != 31101:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_key_seeds_b64url() != 55499:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_seed() != 16988:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -1173,6 +1197,18 @@ _UniffiLib.uniffi_ap2p_ffi_fn_free_ffihybrididentity.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_ap2p_ffi_fn_free_ffihybrididentity.restype = None
+_UniffiLib.uniffi_ap2p_ffi_fn_constructor_ffihybrididentity_from_key_seeds.argtypes = (
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_ap2p_ffi_fn_constructor_ffihybrididentity_from_key_seeds.restype = ctypes.c_void_p
+_UniffiLib.uniffi_ap2p_ffi_fn_constructor_ffihybrididentity_from_key_seeds_b64url.argtypes = (
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_ap2p_ffi_fn_constructor_ffihybrididentity_from_key_seeds_b64url.restype = ctypes.c_void_p
 _UniffiLib.uniffi_ap2p_ffi_fn_constructor_ffihybrididentity_from_seed.argtypes = (
     _UniffiRustBuffer,
     ctypes.c_void_p,
@@ -1443,6 +1479,17 @@ _UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_dispose.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_dispose.restype = None
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_export_cursors_json.argtypes = (
+    ctypes.c_void_p,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_export_cursors_json.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_import_cursors_json.argtypes = (
+    ctypes.c_void_p,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_import_cursors_json.restype = None
 _UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_for_json.argtypes = (
     ctypes.c_void_p,
     _UniffiRustBuffer,
@@ -1452,6 +1499,15 @@ _UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_for_json.arg
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_for_json.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_items_for_json.argtypes = (
+    ctypes.c_void_p,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_items_for_json.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_json.argtypes = (
     ctypes.c_void_p,
     _UniffiRustBuffer,
@@ -1460,6 +1516,13 @@ _UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_json.argtype
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_json.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_open_blob_in_bucket_json.argtypes = (
+    ctypes.c_void_p,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_open_blob_in_bucket_json.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_poll_targets_for_json.argtypes = (
     ctypes.c_void_p,
     _UniffiRustBuffer,
@@ -1478,6 +1541,14 @@ _UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_redacted_string.argtypes =
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_redacted_string.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_set_cursor_for.argtypes = (
+    ctypes.c_void_p,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_set_cursor_for.restype = None
 _UniffiLib.uniffi_ap2p_ffi_fn_clone_ffimediaepochkey.argtypes = (
     ctypes.c_void_p,
     ctypes.POINTER(_UniffiRustCallStatus),
@@ -1862,6 +1933,11 @@ _UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_dispose.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_dispose.restype = None
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_drain_pending_commands_json.argtypes = (
+    ctypes.c_void_p,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_drain_pending_commands_json.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_enable_media.argtypes = (
     ctypes.c_void_p,
     ctypes.c_uint64,
@@ -1937,6 +2013,12 @@ _UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_media_rtc_policy.argtype
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_media_rtc_policy.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_public_keys_json.argtypes = (
+    ctypes.c_void_p,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_public_keys_json.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_safety_number.argtypes = (
     ctypes.c_void_p,
     _UniffiRustBuffer,
@@ -1944,6 +2026,12 @@ _UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_safety_number.argtypes =
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_safety_number.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_transport.argtypes = (
+    ctypes.c_void_p,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_transport.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_pin_root.argtypes = (
     ctypes.c_void_p,
     _UniffiRustBuffer,
@@ -1992,6 +2080,22 @@ _UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_self_peer_id.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_self_peer_id.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_send_binary_to_json.argtypes = (
+    ctypes.c_void_p,
+    ctypes.c_uint64,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_send_binary_to_json.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_send_json_to_json.argtypes = (
+    ctypes.c_void_p,
+    ctypes.c_uint64,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_send_json_to_json.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_send_media_signal_json.argtypes = (
     ctypes.c_void_p,
     ctypes.c_uint64,
@@ -3462,12 +3566,24 @@ _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_build_revocation_dep
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_dispose.argtypes = (
 )
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_dispose.restype = ctypes.c_uint16
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_export_cursors_json.argtypes = (
+)
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_export_cursors_json.restype = ctypes.c_uint16
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_import_cursors_json.argtypes = (
+)
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_import_cursors_json.restype = ctypes.c_uint16
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_for_json.argtypes = (
 )
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_for_json.restype = ctypes.c_uint16
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_items_for_json.argtypes = (
+)
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_items_for_json.restype = ctypes.c_uint16
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_json.argtypes = (
 )
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_json.restype = ctypes.c_uint16
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_open_blob_in_bucket_json.argtypes = (
+)
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_open_blob_in_bucket_json.restype = ctypes.c_uint16
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_poll_targets_for_json.argtypes = (
 )
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_poll_targets_for_json.restype = ctypes.c_uint16
@@ -3477,6 +3593,9 @@ _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_poll_targets_json.re
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_redacted_string.argtypes = (
 )
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_redacted_string.restype = ctypes.c_uint16
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_set_cursor_for.argtypes = (
+)
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_set_cursor_for.restype = ctypes.c_uint16
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimediaepochkey_derive_step_key.argtypes = (
 )
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffimediaepochkey_derive_step_key.restype = ctypes.c_uint16
@@ -3609,6 +3728,9 @@ _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffirevocationstore_unpin_root.restype
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_dispose.argtypes = (
 )
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_dispose.restype = ctypes.c_uint16
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_drain_pending_commands_json.argtypes = (
+)
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_drain_pending_commands_json.restype = ctypes.c_uint16
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_enable_media.argtypes = (
 )
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_enable_media.restype = ctypes.c_uint16
@@ -3645,9 +3767,15 @@ _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_delegation_json.re
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_media_rtc_policy.argtypes = (
 )
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_media_rtc_policy.restype = ctypes.c_uint16
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_public_keys_json.argtypes = (
+)
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_public_keys_json.restype = ctypes.c_uint16
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_safety_number.argtypes = (
 )
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_safety_number.restype = ctypes.c_uint16
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_transport.argtypes = (
+)
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_transport.restype = ctypes.c_uint16
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_pin_root.argtypes = (
 )
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_pin_root.restype = ctypes.c_uint16
@@ -3675,6 +3803,12 @@ _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_self_delegation_usable.
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_self_peer_id.argtypes = (
 )
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_self_peer_id.restype = ctypes.c_uint16
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_binary_to_json.argtypes = (
+)
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_binary_to_json.restype = ctypes.c_uint16
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_json_to_json.argtypes = (
+)
+_UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_json_to_json.restype = ctypes.c_uint16
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_media_signal_json.argtypes = (
 )
 _UniffiLib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_media_signal_json.restype = ctypes.c_uint16
@@ -3858,6 +3992,12 @@ _UniffiLib.uniffi_ap2p_ffi_checksum_constructor_ffiephemeralroomkem_from_seed.re
 _UniffiLib.uniffi_ap2p_ffi_checksum_constructor_ffiephemeralroomkem_generate.argtypes = (
 )
 _UniffiLib.uniffi_ap2p_ffi_checksum_constructor_ffiephemeralroomkem_generate.restype = ctypes.c_uint16
+_UniffiLib.uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_key_seeds.argtypes = (
+)
+_UniffiLib.uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_key_seeds.restype = ctypes.c_uint16
+_UniffiLib.uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_key_seeds_b64url.argtypes = (
+)
+_UniffiLib.uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_key_seeds_b64url.restype = ctypes.c_uint16
 _UniffiLib.uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_seed.argtypes = (
 )
 _UniffiLib.uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_seed.restype = ctypes.c_uint16
@@ -4349,6 +4489,30 @@ class FfiHybridIdentity:
         inst = cls.__new__(cls)
         inst._pointer = pointer
         return inst
+    @classmethod
+    def from_key_seeds(cls, ed_seed: "bytes",mldsa_seed: "bytes"):
+        _UniffiConverterBytes.check_lower(ed_seed)
+        
+        _UniffiConverterBytes.check_lower(mldsa_seed)
+        
+        # Call the (fallible) function before creating any half-baked object instances.
+        pointer = _uniffi_rust_call_with_error(_UniffiConverterTypeFfiError,_UniffiLib.uniffi_ap2p_ffi_fn_constructor_ffihybrididentity_from_key_seeds,
+        _UniffiConverterBytes.lower(ed_seed),
+        _UniffiConverterBytes.lower(mldsa_seed))
+        return cls._make_instance_(pointer)
+
+    @classmethod
+    def from_key_seeds_b64url(cls, ed_seed_b64url: "str",mldsa_seed_b64url: "str"):
+        _UniffiConverterString.check_lower(ed_seed_b64url)
+        
+        _UniffiConverterString.check_lower(mldsa_seed_b64url)
+        
+        # Call the (fallible) function before creating any half-baked object instances.
+        pointer = _uniffi_rust_call_with_error(_UniffiConverterTypeFfiError,_UniffiLib.uniffi_ap2p_ffi_fn_constructor_ffihybrididentity_from_key_seeds_b64url,
+        _UniffiConverterString.lower(ed_seed_b64url),
+        _UniffiConverterString.lower(mldsa_seed_b64url))
+        return cls._make_instance_(pointer)
+
     @classmethod
     def from_seed(cls, seed: "bytes",cfg: "FfiNamespaceConfig"):
         _UniffiConverterBytes.check_lower(seed)
@@ -4959,15 +5123,25 @@ class FfiMailboxEngineProtocol(typing.Protocol):
         raise NotImplementedError
     def dispose(self, ):
         raise NotImplementedError
+    def export_cursors_json(self, ):
+        raise NotImplementedError
+    def import_cursors_json(self, cursors_json: "str"):
+        raise NotImplementedError
     def ingest_polled_for_json(self, endpoint_id: "str",bucket: "str",oldest_seq: "typing.Optional[str]",items_json: "str"):
         raise NotImplementedError
+    def ingest_polled_items_for_json(self, endpoint_id: "str",bucket: "str",oldest_seq: "typing.Optional[str]",items_json: "str"):
+        raise NotImplementedError
     def ingest_polled_json(self, bucket: "str",oldest_seq: "typing.Optional[str]",items_json: "str"):
+        raise NotImplementedError
+    def open_blob_in_bucket_json(self, bucket: "str",blob: "bytes"):
         raise NotImplementedError
     def poll_targets_for_json(self, endpoint_id: "str",now_unix_s: "int"):
         raise NotImplementedError
     def poll_targets_json(self, now_unix_s: "int"):
         raise NotImplementedError
     def redacted_string(self, ):
+        raise NotImplementedError
+    def set_cursor_for(self, endpoint_id: "str",bucket: "str",seq_decimal: "str"):
         raise NotImplementedError
 
 
@@ -5063,6 +5237,26 @@ class FfiMailboxEngine:
 
 
 
+    def export_cursors_json(self, ) -> "str":
+        return _UniffiConverterString.lift(
+            _uniffi_rust_call_with_error(_UniffiConverterTypeFfiError,_UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_export_cursors_json,self._uniffi_clone_pointer(),)
+        )
+
+
+
+
+
+    def import_cursors_json(self, cursors_json: "str") -> None:
+        _UniffiConverterString.check_lower(cursors_json)
+        
+        _uniffi_rust_call_with_error(_UniffiConverterTypeFfiError,_UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_import_cursors_json,self._uniffi_clone_pointer(),
+        _UniffiConverterString.lower(cursors_json))
+
+
+
+
+
+
     def ingest_polled_for_json(self, endpoint_id: "str",bucket: "str",oldest_seq: "typing.Optional[str]",items_json: "str") -> "str":
         _UniffiConverterString.check_lower(endpoint_id)
         
@@ -5074,6 +5268,27 @@ class FfiMailboxEngine:
         
         return _UniffiConverterString.lift(
             _uniffi_rust_call_with_error(_UniffiConverterTypeFfiError,_UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_for_json,self._uniffi_clone_pointer(),
+        _UniffiConverterString.lower(endpoint_id),
+        _UniffiConverterString.lower(bucket),
+        _UniffiConverterOptionalString.lower(oldest_seq),
+        _UniffiConverterString.lower(items_json))
+        )
+
+
+
+
+
+    def ingest_polled_items_for_json(self, endpoint_id: "str",bucket: "str",oldest_seq: "typing.Optional[str]",items_json: "str") -> "str":
+        _UniffiConverterString.check_lower(endpoint_id)
+        
+        _UniffiConverterString.check_lower(bucket)
+        
+        _UniffiConverterOptionalString.check_lower(oldest_seq)
+        
+        _UniffiConverterString.check_lower(items_json)
+        
+        return _UniffiConverterString.lift(
+            _uniffi_rust_call_with_error(_UniffiConverterTypeFfiError,_UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_items_for_json,self._uniffi_clone_pointer(),
         _UniffiConverterString.lower(endpoint_id),
         _UniffiConverterString.lower(bucket),
         _UniffiConverterOptionalString.lower(oldest_seq),
@@ -5096,6 +5311,21 @@ class FfiMailboxEngine:
         _UniffiConverterString.lower(bucket),
         _UniffiConverterOptionalString.lower(oldest_seq),
         _UniffiConverterString.lower(items_json))
+        )
+
+
+
+
+
+    def open_blob_in_bucket_json(self, bucket: "str",blob: "bytes") -> "typing.Optional[str]":
+        _UniffiConverterString.check_lower(bucket)
+        
+        _UniffiConverterBytes.check_lower(blob)
+        
+        return _UniffiConverterOptionalString.lift(
+            _uniffi_rust_call_with_error(_UniffiConverterTypeFfiError,_UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_open_blob_in_bucket_json,self._uniffi_clone_pointer(),
+        _UniffiConverterString.lower(bucket),
+        _UniffiConverterBytes.lower(blob))
         )
 
 
@@ -5133,6 +5363,23 @@ class FfiMailboxEngine:
         return _UniffiConverterString.lift(
             _uniffi_rust_call(_UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_redacted_string,self._uniffi_clone_pointer(),)
         )
+
+
+
+
+
+    def set_cursor_for(self, endpoint_id: "str",bucket: "str",seq_decimal: "str") -> None:
+        _UniffiConverterString.check_lower(endpoint_id)
+        
+        _UniffiConverterString.check_lower(bucket)
+        
+        _UniffiConverterString.check_lower(seq_decimal)
+        
+        _uniffi_rust_call_with_error(_UniffiConverterTypeFfiError,_UniffiLib.uniffi_ap2p_ffi_fn_method_ffimailboxengine_set_cursor_for,self._uniffi_clone_pointer(),
+        _UniffiConverterString.lower(endpoint_id),
+        _UniffiConverterString.lower(bucket),
+        _UniffiConverterString.lower(seq_decimal))
+
 
 
 
@@ -6173,6 +6420,8 @@ class _UniffiConverterTypeFfiRevocationStore:
 class FfiRoomEngineProtocol(typing.Protocol):
     def dispose(self, ):
         raise NotImplementedError
+    def drain_pending_commands_json(self, ):
+        raise NotImplementedError
     def enable_media(self, now_ms: "int",enabled: "bool"):
         raise NotImplementedError
     def export_revocations_into(self, store: "FfiRevocationStore"):
@@ -6197,7 +6446,11 @@ class FfiRoomEngineProtocol(typing.Protocol):
         raise NotImplementedError
     def peer_media_rtc_policy(self, peer_id: "str",now_ms: "int"):
         raise NotImplementedError
+    def peer_public_keys_json(self, peer_id: "str"):
+        raise NotImplementedError
     def peer_safety_number(self, peer_id: "str",now_ms: "int"):
+        raise NotImplementedError
+    def peer_transport(self, peer_id: "str"):
         raise NotImplementedError
     def pin_root(self, root_fp_hex: "str"):
         raise NotImplementedError
@@ -6216,6 +6469,10 @@ class FfiRoomEngineProtocol(typing.Protocol):
     def self_delegation_usable(self, now_ms: "int"):
         raise NotImplementedError
     def self_peer_id(self, ):
+        raise NotImplementedError
+    def send_binary_to_json(self, now_ms: "int",to: "str",data: "bytes"):
+        raise NotImplementedError
+    def send_json_to_json(self, now_ms: "int",to: "str",payload_json: "str"):
         raise NotImplementedError
     def send_media_signal_json(self, now_ms: "int",to: "str",payload_json: "str"):
         raise NotImplementedError
@@ -6276,6 +6533,15 @@ class FfiRoomEngine:
     def dispose(self, ) -> None:
         _uniffi_rust_call(_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_dispose,self._uniffi_clone_pointer(),)
 
+
+
+
+
+
+    def drain_pending_commands_json(self, ) -> "str":
+        return _UniffiConverterString.lift(
+            _uniffi_rust_call_with_error(_UniffiConverterTypeFfiError,_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_drain_pending_commands_json,self._uniffi_clone_pointer(),)
+        )
 
 
 
@@ -6433,6 +6699,18 @@ class FfiRoomEngine:
 
 
 
+    def peer_public_keys_json(self, peer_id: "str") -> "typing.Optional[str]":
+        _UniffiConverterString.check_lower(peer_id)
+        
+        return _UniffiConverterOptionalString.lift(
+            _uniffi_rust_call_with_error(_UniffiConverterTypeFfiError,_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_public_keys_json,self._uniffi_clone_pointer(),
+        _UniffiConverterString.lower(peer_id))
+        )
+
+
+
+
+
     def peer_safety_number(self, peer_id: "str",now_ms: "int") -> "typing.Optional[typing.List[str]]":
         _UniffiConverterString.check_lower(peer_id)
         
@@ -6442,6 +6720,18 @@ class FfiRoomEngine:
             _uniffi_rust_call_with_error(_UniffiConverterTypeFfiError,_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_safety_number,self._uniffi_clone_pointer(),
         _UniffiConverterString.lower(peer_id),
         _UniffiConverterUInt64.lower(now_ms))
+        )
+
+
+
+
+
+    def peer_transport(self, peer_id: "str") -> "typing.Optional[str]":
+        _UniffiConverterString.check_lower(peer_id)
+        
+        return _UniffiConverterOptionalString.lift(
+            _uniffi_rust_call_with_error(_UniffiConverterTypeFfiError,_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_transport,self._uniffi_clone_pointer(),
+        _UniffiConverterString.lower(peer_id))
         )
 
 
@@ -6531,6 +6821,42 @@ class FfiRoomEngine:
     def self_peer_id(self, ) -> "str":
         return _UniffiConverterString.lift(
             _uniffi_rust_call_with_error(_UniffiConverterTypeFfiError,_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_self_peer_id,self._uniffi_clone_pointer(),)
+        )
+
+
+
+
+
+    def send_binary_to_json(self, now_ms: "int",to: "str",data: "bytes") -> "str":
+        _UniffiConverterUInt64.check_lower(now_ms)
+        
+        _UniffiConverterString.check_lower(to)
+        
+        _UniffiConverterBytes.check_lower(data)
+        
+        return _UniffiConverterString.lift(
+            _uniffi_rust_call_with_error(_UniffiConverterTypeFfiError,_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_send_binary_to_json,self._uniffi_clone_pointer(),
+        _UniffiConverterUInt64.lower(now_ms),
+        _UniffiConverterString.lower(to),
+        _UniffiConverterBytes.lower(data))
+        )
+
+
+
+
+
+    def send_json_to_json(self, now_ms: "int",to: "str",payload_json: "str") -> "str":
+        _UniffiConverterUInt64.check_lower(now_ms)
+        
+        _UniffiConverterString.check_lower(to)
+        
+        _UniffiConverterString.check_lower(payload_json)
+        
+        return _UniffiConverterString.lift(
+            _uniffi_rust_call_with_error(_UniffiConverterTypeFfiError,_UniffiLib.uniffi_ap2p_ffi_fn_method_ffiroomengine_send_json_to_json,self._uniffi_clone_pointer(),
+        _UniffiConverterUInt64.lower(now_ms),
+        _UniffiConverterString.lower(to),
+        _UniffiConverterString.lower(payload_json))
         )
 
 
@@ -8171,6 +8497,16 @@ class FfiError:  # type: ignore
         def __repr__(self):
             return "FfiError.Crypto({})".format(str(self))
     _UniffiTempFfiError.Crypto = Crypto # type: ignore
+    class PeerNotFound(_UniffiTempFfiError):
+        def __init__(self, peer_id):
+            super().__init__(", ".join([
+                "peer_id={!r}".format(peer_id),
+            ]))
+            self.peer_id = peer_id
+
+        def __repr__(self):
+            return "FfiError.PeerNotFound({})".format(str(self))
+    _UniffiTempFfiError.PeerNotFound = PeerNotFound # type: ignore
     class Disposed(_UniffiTempFfiError):
         def __init__(self):
             pass
@@ -8196,6 +8532,10 @@ class _UniffiConverterTypeFfiError(_UniffiConverterRustBuffer):
                 _UniffiConverterString.read(buf),
             )
         if variant == 3:
+            return FfiError.PeerNotFound(
+                _UniffiConverterString.read(buf),
+            )
+        if variant == 4:
             return FfiError.Disposed(
             )
         raise InternalError("Raw enum value doesn't match any cases")
@@ -8208,6 +8548,9 @@ class _UniffiConverterTypeFfiError(_UniffiConverterRustBuffer):
         if isinstance(value, FfiError.Crypto):
             _UniffiConverterString.check_lower(value.msg)
             return
+        if isinstance(value, FfiError.PeerNotFound):
+            _UniffiConverterString.check_lower(value.peer_id)
+            return
         if isinstance(value, FfiError.Disposed):
             return
 
@@ -8219,8 +8562,11 @@ class _UniffiConverterTypeFfiError(_UniffiConverterRustBuffer):
         if isinstance(value, FfiError.Crypto):
             buf.write_i32(2)
             _UniffiConverterString.write(value.msg, buf)
-        if isinstance(value, FfiError.Disposed):
+        if isinstance(value, FfiError.PeerNotFound):
             buf.write_i32(3)
+            _UniffiConverterString.write(value.peer_id, buf)
+        if isinstance(value, FfiError.Disposed):
+            buf.write_i32(4)
 
 
 

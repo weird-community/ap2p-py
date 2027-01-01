@@ -215,7 +215,7 @@ async def open_proxied_connection(
                 timeout=timeout,
             )
         return reader, writer
-    except Exception:
+    except BaseException:
         writer.close()
         try:
             await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
@@ -424,7 +424,7 @@ class AsyncWebSocket:
                 return cls(reader, writer)
 
             return await asyncio.wait_for(_upgrade(), timeout=timeout)
-        except Exception:
+        except BaseException:
             writer.close()
             try:
                 await asyncio.wait_for(writer.wait_closed(), timeout=2.0)

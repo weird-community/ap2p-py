@@ -295,6 +295,10 @@ class Room:
         self._open_sockets: dict[int, AsyncWebSocket] = {}
         self._socket_opened_at: dict[int, float] = {}
         self._connecting_eps: set[int] = set()
+        self._connect_gens: dict[int, int] = {}
+        self._next_connect_gen = 1
+        self._connecting_tasks: dict[int, asyncio.Task[None]] = {}
+        self._peer_pc_gens: dict[str, int] = {}
         self._reconnect_tasks: dict[int, asyncio.Task[None]] = {}
         self._reconnect_attempts: dict[int, int] = {}
         self._fatal_eps: set[int] = set()
@@ -399,6 +403,11 @@ class Room:
         async def _dial_one(idx: int, ep: RoomEndpoint) -> None:
             nonlocal settled, last_err, settle_handle
             room._connecting_eps.add(idx)
+            gen = room._alloc_connect_gen(idx)
+            cur_task = asyncio.current_task()
+            if cur_task is not None:
+                room._connecting_tasks[idx] = cur_task
+            ws: AsyncWebSocket | None = None
             try:
                 ws = await AsyncWebSocket.connect(
                     ep.ws_url,
@@ -406,27 +415,46 @@ class Room:
                     origin_header=ep.origin_header,
                     proxy=ep.proxy,
                 )
-                if room._closed or idx in room._fatal_eps or idx in room._open_sockets:
+                if room._closed or idx in room._fatal_eps or room._connect_gens.get(idx) != gen or idx in room._open_sockets:
                     try:
                         await ws.close()
                     except Exception:
                         pass
+                    if done_ev.is_set():
+                        room._pending_initial = max(0, room._pending_initial - 1)
+                        if room._connect_gens.get(idx) == gen:
+                            room._connecting_eps.discard(idx)
+                            room._connecting_tasks.pop(idx, None)
                     return
                 await ws.send_text(json.dumps({"t": "join", "room": room.room_id, "peer": pid}))
-                if room._closed or idx in room._fatal_eps or idx in room._open_sockets:
+                if room._closed or idx in room._fatal_eps or room._connect_gens.get(idx) != gen or idx in room._open_sockets:
                     try:
                         await ws.close()
                     except Exception:
                         pass
+                    if done_ev.is_set():
+                        room._pending_initial = max(0, room._pending_initial - 1)
+                        if room._connect_gens.get(idx) == gen:
+                            room._connecting_eps.discard(idx)
+                            room._connecting_tasks.pop(idx, None)
                     return
                 room._open_sockets[idx] = ws
                 room._socket_opened_at[idx] = time.monotonic()
                 room._tasks.append(asyncio.create_task(room._read_loop(idx, ws)))
             except BaseException as exc:
-                last_err = exc
+                if ws is not None and room._open_sockets.get(idx) is not ws:
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
                 if done_ev.is_set():
                     room._pending_initial = max(0, room._pending_initial - 1)
+                if room._connect_gens.get(idx) != gen:
+                    return
+                last_err = exc
+                if done_ev.is_set():
                     room._connecting_eps.discard(idx)
+                    room._connecting_tasks.pop(idx, None)
                     if not room._closed and room._auto_reconnect and idx not in room._fatal_eps:
                         room._schedule_reconnect(idx)
                     elif not room._closed and not room._open_sockets and room._pending_initial == 0 and not room._reconnect_tasks:
@@ -435,10 +463,14 @@ class Room:
             else:
                 if done_ev.is_set():
                     room._pending_initial = max(0, room._pending_initial - 1)
-                    room._connecting_eps.discard(idx)
+                    if room._connect_gens.get(idx) == gen:
+                        room._connecting_eps.discard(idx)
+                        room._connecting_tasks.pop(idx, None)
                     return
             finally:
-                room._connecting_eps.discard(idx)
+                if room._connect_gens.get(idx) == gen:
+                    room._connecting_eps.discard(idx)
+                    room._connecting_tasks.pop(idx, None)
 
             room._pending_initial = max(0, room._pending_initial - 1)
             settled += 1
@@ -551,11 +583,21 @@ class Room:
 
         self._reconnect_tasks[idx] = asyncio.create_task(_run())
 
+    def _alloc_connect_gen(self, idx: int) -> int:
+        gen = self._next_connect_gen
+        self._next_connect_gen += 1
+        self._connect_gens[idx] = gen
+        return gen
+
     async def _attempt_reconnect(self, idx: int) -> None:
         if self._closed or idx in self._fatal_eps or idx in self._open_sockets or idx in self._connecting_eps:
             return
         ep = self._resolved_endpoints[idx]
         self._connecting_eps.add(idx)
+        gen = self._alloc_connect_gen(idx)
+        cur_task = asyncio.current_task()
+        if cur_task is not None:
+            self._connecting_tasks[idx] = cur_task
         created: Optional[AsyncWebSocket] = None
         try:
             ws = await AsyncWebSocket.connect(
@@ -565,21 +607,29 @@ class Room:
                 proxy=ep.proxy,
             )
             created = ws
-            if self._closed or idx in self._fatal_eps or idx in self._open_sockets:
-                self._connecting_eps.discard(idx)
+            if self._closed or idx in self._fatal_eps or self._connect_gens.get(idx) != gen or idx in self._open_sockets:
+                if self._connect_gens.get(idx) == gen:
+                    self._connecting_eps.discard(idx)
+                    self._connecting_tasks.pop(idx, None)
                 await ws.close()
                 return
             self._open_sockets[idx] = ws
             self._socket_opened_at[idx] = time.monotonic()
             await ws.send_text(json.dumps({"t": "join", "room": self.room_id, "peer": self.peer_id}))
-            if self._closed or idx in self._fatal_eps or self._open_sockets.get(idx) is not ws:
-                self._connecting_eps.discard(idx)
+            if self._closed or idx in self._fatal_eps or self._connect_gens.get(idx) != gen or self._open_sockets.get(idx) is not ws:
+                if self._open_sockets.get(idx) is ws:
+                    self._open_sockets.pop(idx, None)
+                    self._socket_opened_at.pop(idx, None)
+                if self._connect_gens.get(idx) == gen:
+                    self._connecting_eps.discard(idx)
+                    self._connecting_tasks.pop(idx, None)
                 await ws.close()
                 return
             self._connecting_eps.discard(idx)
+            self._connecting_tasks.pop(idx, None)
             self._emit_joined_status()
             self._tasks.append(asyncio.create_task(self._read_loop(idx, ws)))
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             if created is not None:
                 if self._open_sockets.get(idx) is created:
                     self._open_sockets.pop(idx, None)
@@ -588,7 +638,10 @@ class Room:
                     await created.close()
                 except Exception:
                     pass
+            if self._connect_gens.get(idx) != gen:
+                return
             self._connecting_eps.discard(idx)
+            self._connecting_tasks.pop(idx, None)
             if not self._closed and self._auto_reconnect and idx not in self._fatal_eps and idx not in self._open_sockets:
                 self._schedule_reconnect(idx)
 
@@ -627,8 +680,15 @@ class Room:
                 t = self._reconnect_tasks.pop(idx, None)
                 if t is not None:
                     t.cancel()
+                ct = self._connecting_tasks.pop(idx, None)
+                self._alloc_connect_gen(idx)
+                self._connecting_eps.discard(idx)
+                if ct is not None:
+                    ct.cancel()
                 self._reconnect_attempts[idx] = 0
-                await self._attempt_reconnect(idx)
+                task = asyncio.create_task(self._attempt_reconnect(idx))
+                self._tasks.append(task)
+        await asyncio.sleep(0)
 
     def _union_roster(self) -> list[str]:
         keys = sorted(self._endpoint_rosters.keys())
@@ -846,6 +906,11 @@ class Room:
     ) -> None:
         if self._closed:
             return
+        if "pc_gen" in payload:
+            gen = payload.pop("pc_gen", None)
+            pid = payload.get("peer_id") or payload.get("from")
+            if isinstance(gen, int) and isinstance(pid, str) and self._peer_pc_gens.get(pid) != gen:
+                return
         now_ms = int(time.time() * 1000)
         cmds = json.loads(_wrap(self._engine.handle_input_json, now_ms, json.dumps(payload)))
         await self._dispatch_cmds_locked(cmds, deferred, dead)
@@ -858,7 +923,7 @@ class Room:
         deferred: list[Callable[[], None]],
         dead: list[tuple[int, AsyncWebSocket]],
     ) -> None:
-        promote: list[str] = []
+        trust_updates: list[tuple[str, bool]] = []
         for cmd in cmds:
             ct = cmd.get("type")
             if ct == "send_ws_signal":
@@ -886,36 +951,43 @@ class Room:
                     deferred.append(lambda a=a, data=data: a.send_binary(data))
             elif ct == "create_peer_connection" and self._rtc_factory is not None:
                 remote = cmd["peer_id"]
+                old = self._peers.pop(remote, None)
+                if old is not None:
+                    deferred.append(lambda a=old: a.close())
+                pc_gen = self._peer_pc_gens.get(remote, 0) + 1
+                self._peer_pc_gens[remote] = pc_gen
                 cbs = RtcCallbacks(
-                    on_local_offer=lambda sdp, r=remote: self._schedule_feed(
-                        {"type": "local_offer", "peer_id": r, "sdp": sdp}
+                    on_local_offer=lambda sdp, r=remote, g=pc_gen: self._peer_pc_gens.get(r) == g and self._schedule_feed(
+                        {"type": "local_offer", "peer_id": r, "sdp": sdp, "pc_gen": g}
                     ),
-                    on_local_answer=lambda sdp, r=remote: self._schedule_feed(
-                        {"type": "local_answer", "peer_id": r, "sdp": sdp}
+                    on_local_answer=lambda sdp, r=remote, g=pc_gen: self._peer_pc_gens.get(r) == g and self._schedule_feed(
+                        {"type": "local_answer", "peer_id": r, "sdp": sdp, "pc_gen": g}
                     ),
-                    on_local_ice_candidate=lambda c, r=remote: self._schedule_feed(
+                    on_local_ice_candidate=lambda c, r=remote, g=pc_gen: self._peer_pc_gens.get(r) == g and self._schedule_feed(
                         {
                             "type": "local_ice_candidate",
                             "peer_id": r,
                             "candidate": c.candidate if c else None,
                             "sdp_mid": c.sdp_mid if c else None,
                             "sdp_mline_index": c.sdp_mline_index if c else None,
+                            "pc_gen": g,
                         }
                     ),
-                    on_dc_open=lambda r=remote: self._schedule_feed(
-                        {"type": "dc_open", "peer_id": r}
+                    on_dc_open=lambda r=remote, g=pc_gen: self._peer_pc_gens.get(r) == g and self._schedule_feed(
+                        {"type": "dc_open", "peer_id": r, "pc_gen": g}
                     ),
-                    on_dc_closed=lambda r=remote: self._schedule_feed(
-                        {"type": "dc_closed", "peer_id": r}
+                    on_dc_closed=lambda r=remote, g=pc_gen: self._peer_pc_gens.get(r) == g and self._schedule_feed(
+                        {"type": "dc_closed", "peer_id": r, "pc_gen": g}
                     ),
-                    on_dc_text=lambda t, r=remote: self._schedule_feed(
-                        {"type": "dc_text", "from": r, "text": t}
+                    on_dc_text=lambda t, r=remote, g=pc_gen: self._peer_pc_gens.get(r) == g and self._schedule_feed(
+                        {"type": "dc_text", "from": r, "text": t, "pc_gen": g}
                     ),
-                    on_dc_binary=lambda d, r=remote: self._schedule_feed(
+                    on_dc_binary=lambda d, r=remote, g=pc_gen: self._peer_pc_gens.get(r) == g and self._schedule_feed(
                         {
                             "type": "dc_binary",
                             "from": r,
                             "data_b64": base64.b64encode(d).decode("ascii"),
+                            "pc_gen": g,
                         }
                     ),
                 )
@@ -955,7 +1027,9 @@ class Room:
                     )
                     deferred.append(lambda a=a, p=payload_c: a.add_ice_candidate(p))
             elif ct == "close_peer_connection":
-                a = self._peers.pop(cmd["peer_id"], None)
+                remote = cmd["peer_id"]
+                self._peer_pc_gens[remote] = self._peer_pc_gens.get(remote, 0) + 1
+                a = self._peers.pop(remote, None)
                 if a is not None:
                     deferred.append(lambda a=a: a.close())
             elif ct == "emit_peer_verified":
@@ -979,11 +1053,12 @@ class Room:
                     RoomEvent(type="peer_verified", peer_id=remote, identity=fp, public_keys=pks, delegation=del_info)
                 )
                 self._refresh_peer_transport(remote)
+                trusted = False
                 try:
-                    if self._allows_direct(remote, fp) is True:
-                        promote.append(remote)
+                    trusted = self._allows_direct(remote, fp) is True
                 except Exception:
                     pass
+                trust_updates.append((remote, trusted))
             elif ct == "emit_identity_revoked":
                 tomb = cmd.get("tombstone")
                 root_obj = cmd.get("root")
@@ -1009,6 +1084,7 @@ class Room:
                 )
             elif ct == "emit_peer_left":
                 pid_left = cmd["peer_id"]
+                self._peer_pc_gens[pid_left] = self._peer_pc_gens.get(pid_left, 0) + 1
                 self._peer_transports.pop(pid_left, None)
                 self._peer_fps.pop(pid_left, None)
                 self._peer_keys.pop(pid_left, None)
@@ -1063,9 +1139,9 @@ class Room:
                         payload=cmd.get("payload"),
                     )
                 )
-        for target in promote:
+        for target, trusted in trust_updates:
             await self._feed_locked(
-                {"type": "set_peer_direct_trust", "peer_id": target, "trusted": True},
+                {"type": "set_peer_direct_trust", "peer_id": target, "trusted": trusted},
                 deferred,
                 dead,
             )
@@ -1285,6 +1361,11 @@ class Room:
         for t in list(self._reconnect_tasks.values()):
             t.cancel()
         self._reconnect_tasks.clear()
+        for t in list(self._connecting_tasks.values()):
+            t.cancel()
+        self._connecting_tasks.clear()
+        self._connecting_eps.clear()
+        self._peer_pc_gens.clear()
         for t in self._tasks:
             t.cancel()
         try:

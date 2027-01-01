@@ -308,6 +308,108 @@ class TestParityUpgrade(unittest.IsolatedAsyncioTestCase):
                 cfg.dispose()
                 await relay.stop()
 
+    async def test_wake_cancels_stalled_in_flight_connect(self) -> None:
+        relay = _TestRelay()
+        await relay.start()
+        relay_port = int(relay.url.rsplit(":", 1)[1].split("/")[0])
+        stall = False
+        active: list[asyncio.StreamWriter] = []
+        handler_tasks: set[asyncio.Task] = set()
+
+        async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                while True:
+                    data = await reader.read(16384)
+                    if not data:
+                        break
+                    writer.write(data)
+                    await writer.drain()
+            except Exception:
+                pass
+            finally:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+        async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            cur = asyncio.current_task()
+            if cur is not None:
+                handler_tasks.add(cur)
+            active.append(writer)
+            up_w: asyncio.StreamWriter | None = None
+            try:
+                if stall:
+                    try:
+                        await asyncio.sleep(30.0)
+                    except asyncio.CancelledError:
+                        pass
+                    return
+                up_r, up_w = await asyncio.open_connection("127.0.0.1", relay_port)
+                active.append(up_w)
+                await asyncio.gather(_pipe(reader, up_w), _pipe(up_r, writer))
+            except Exception:
+                pass
+            finally:
+                for w in (up_w, writer):
+                    if w is not None:
+                        try:
+                            w.close()
+                            await w.wait_closed()
+                        except Exception:
+                            pass
+                if cur is not None:
+                    handler_tasks.discard(cur)
+
+        fwd = await asyncio.start_server(_handle, "127.0.0.1", 0)
+        fwd_port = fwd.sockets[0].getsockname()[1]
+        cfg = NamespaceConfig("parity-py-stall")
+        sec = RoomSecret.generate()
+        room = None
+        try:
+            room = await Room.connect(RoomOptions(config=cfg, secret=sec, ws_url=f"ws://127.0.0.1:{fwd_port}/ws", peer_id=generate_peer_id()))
+            await _wait_for_event(
+                room,
+                lambda e: e.type == "connection_status" and e.status is not None and e.status.state == "joined",
+            )
+            stall = True
+            for w in list(active):
+                try:
+                    w.close()
+                    await w.wait_closed()
+                except Exception:
+                    pass
+            active.clear()
+            await asyncio.sleep(0.9)
+            stall = False
+            t0 = asyncio.get_running_loop().time()
+            await room.wake()
+            await _wait_for_event(
+                room,
+                lambda e: e.type == "connection_status" and e.status is not None and e.status.state == "joined" and e.status.active_endpoints == 1,
+                timeout=2.5,
+            )
+            self.assertLess(asyncio.get_running_loop().time() - t0, 2.5)
+        finally:
+            if room is not None:
+                await room.close()
+            for t in list(handler_tasks):
+                t.cancel()
+            if handler_tasks:
+                await asyncio.gather(*list(handler_tasks), return_exceptions=True)
+            for w in list(active):
+                try:
+                    w.close()
+                    await w.wait_closed()
+                except Exception:
+                    pass
+            fwd.close()
+            await fwd.wait_closed()
+            sec.dispose()
+            cfg.dispose()
+            await relay.stop()
+
     async def test_mailbox_cursors_replay_shared_provider_origin_401_and_turn(self) -> None:
         lock = threading.Lock()
         state: dict = {

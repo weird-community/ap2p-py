@@ -1,0 +1,549 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+from ap2p import (
+    Ap2pError,
+    CustomMailboxTokenProvider,
+    HybridIdentity,
+    MailboxClient,
+    MailboxEndpoint,
+    MailboxToken,
+    NamespaceConfig,
+    OpenMintMailboxTokenProvider,
+    PeerNotFoundError,
+    Room,
+    RoomOptions,
+    RoomSecret,
+    TurnCredentialsProvider,
+    generate_peer_id,
+)
+from ap2p.pins import DEFAULT_MAX_STREAM_BLOB_BYTES
+
+WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+async def _ws_send_text(w: asyncio.StreamWriter, text: str) -> None:
+    data = text.encode("utf-8")
+    n = len(data)
+    hdr = bytearray([0x81])
+    if n < 126:
+        hdr.append(n)
+    elif n < 65536:
+        hdr.append(126)
+        hdr.extend(n.to_bytes(2, "big"))
+    else:
+        hdr.append(127)
+        hdr.extend(n.to_bytes(8, "big"))
+    w.write(bytes(hdr) + data)
+    await w.drain()
+
+
+async def _ws_recv_text(r: asyncio.StreamReader) -> str | None:
+    hdr = await r.readexactly(2)
+    opcode = hdr[0] & 0x0F
+    if opcode == 0x8:
+        return None
+    masked = (hdr[1] & 0x80) != 0
+    length = hdr[1] & 0x7F
+    if length == 126:
+        length = int.from_bytes(await r.readexactly(2), "big")
+    elif length == 127:
+        length = int.from_bytes(await r.readexactly(8), "big")
+    mask = await r.readexactly(4) if masked else b""
+    payload = bytearray(await r.readexactly(length))
+    if masked:
+        for i in range(length):
+            payload[i] ^= mask[i & 3]
+    if opcode == 0x1:
+        return payload.decode("utf-8")
+    return ""
+
+
+class _TestRelay:
+    def __init__(self) -> None:
+        self.rooms: dict[str, dict[str, asyncio.StreamWriter]] = {}
+        self.server: asyncio.base_events.Server | None = None
+        self.url = ""
+        self.reject_next_code: str | None = None
+        self.close_on_reject: bool = True
+        self.join_count = 0
+
+    async def start(self) -> None:
+        self.server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        port = self.server.sockets[0].getsockname()[1]
+        self.url = f"ws://127.0.0.1:{port}/ws"
+
+    async def _handle(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        joined: tuple[str, str] | None = None
+        try:
+            head = (await r.readuntil(b"\r\n\r\n")).decode("latin1")
+            key = ""
+            for line in head.split("\r\n")[1:]:
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+            accept = base64.b64encode(hashlib.sha1((key + WS_MAGIC).encode()).digest()).decode()
+            w.write(
+                f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode()
+            )
+            await w.drain()
+            while True:
+                txt = await _ws_recv_text(r)
+                if txt is None:
+                    break
+                if not txt:
+                    continue
+                msg = json.loads(txt)
+                t = msg.get("t")
+                if t == "join":
+                    self.join_count += 1
+                    if self.reject_next_code is not None:
+                        code = self.reject_next_code
+                        self.reject_next_code = None
+                        await _ws_send_text(w, json.dumps({"t": "error", "code": code, "message": "denied"}))
+                        if self.close_on_reject:
+                            break
+                        continue
+                    rid = msg["room"]
+                    pid = msg["peer"]
+                    joined = (rid, pid)
+                    rm = self.rooms.setdefault(rid, {})
+                    existing = list(rm.keys())
+                    rm[pid] = w
+                    await _ws_send_text(w, json.dumps({"t": "peers", "peers": existing}))
+                    for opid, ow in list(rm.items()):
+                        if opid != pid:
+                            await _ws_send_text(ow, json.dumps({"t": "peer-joined", "peer": pid}))
+                elif t == "signal" and joined is not None:
+                    rid, pid = joined
+                    target = self.rooms.get(rid, {}).get(msg.get("to", ""))
+                    if target is not None:
+                        await _ws_send_text(
+                            target,
+                            json.dumps({"t": "signal", "from": pid, "payload": msg.get("payload")}),
+                        )
+                elif t == "ping":
+                    await _ws_send_text(w, '{"t":"pong"}')
+                elif t == "leave":
+                    break
+        except Exception:
+            pass
+        finally:
+            if joined is not None:
+                rid, pid = joined
+                rm = self.rooms.get(rid, {})
+                if rm.get(pid) is w:
+                    del rm[pid]
+                    for ow in list(rm.values()):
+                        try:
+                            await _ws_send_text(ow, json.dumps({"t": "peer-left", "peer": pid}))
+                        except Exception:
+                            pass
+            try:
+                w.close()
+                await w.wait_closed()
+            except Exception:
+                pass
+
+    async def stop(self) -> None:
+        if self.server is not None:
+            self.server.close()
+            await self.server.wait_closed()
+
+
+async def _wait_for_event(room: Room, pred, timeout: float = 5.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise AssertionError("timed out waiting for room event")
+        ev = await asyncio.wait_for(room.next_event(), timeout=rem)
+        if ev is None:
+            raise AssertionError("room event stream closed unexpectedly")
+        if pred(ev):
+            return ev
+
+
+class TestParityUpgrade(unittest.IsolatedAsyncioTestCase):
+    async def test_default_stream_blob_limit_and_key_seeds(self) -> None:
+        self.assertEqual(DEFAULT_MAX_STREAM_BLOB_BYTES, 64 * 1024 * 1024)
+        cfg = NamespaceConfig("parity-py-seeds")
+        try:
+            ed_seed = bytes(range(1, 33))
+            ml_seed = bytes((i * 7 + 3) & 0xFF for i in range(32))
+            id1 = HybridIdentity.from_key_seeds(ed_seed, ml_seed)
+            id2 = HybridIdentity.from_key_seeds_b64url(
+                base64.urlsafe_b64encode(ed_seed).decode("ascii").rstrip("="),
+                base64.urlsafe_b64encode(ml_seed).decode("ascii").rstrip("="),
+            )
+            self.assertEqual(id1.ed_pub(), id2.ed_pub())
+            self.assertEqual(id1.mldsa_pub(), id2.mldsa_pub())
+            self.assertEqual(len(id1.ed_pub()), 32)
+            self.assertEqual(len(id1.mldsa_pub()), 1952)
+            with self.assertRaises(Ap2pError):
+                HybridIdentity.from_key_seeds(bytes(32), ml_seed)
+            with self.assertRaises(Ap2pError):
+                HybridIdentity.from_key_seeds(ed_seed, bytes(32))
+        finally:
+            cfg.dispose()
+
+    async def test_unicast_peer_keys_transport_and_missing_peer(self) -> None:
+        relay = _TestRelay()
+        await relay.start()
+        cfg = NamespaceConfig("parity-py-room")
+        sec = RoomSecret.generate()
+        id_a = HybridIdentity.generate(cfg)
+        id_b = HybridIdentity.generate(cfg)
+        id_c = HybridIdentity.generate(cfg)
+        ra = rb = rc = None
+        try:
+            ra = await Room.connect(RoomOptions(config=cfg, secret=sec, ws_url=relay.url, identity=id_a, peer_id=generate_peer_id()))
+            rb = await Room.connect(RoomOptions(config=cfg, secret=sec, ws_url=relay.url, identity=id_b, peer_id=generate_peer_id()))
+            rc = await Room.connect(RoomOptions(config=cfg, secret=sec, ws_url=relay.url, identity=id_c, peer_id=generate_peer_id()))
+
+            seen_events: list = []
+
+            async def _wait_for_ra(pred, timeout: float = 5.0):
+                for i, e in enumerate(seen_events):
+                    if pred(e):
+                        return seen_events.pop(i)
+                deadline = time.monotonic() + timeout
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise AssertionError("timed out waiting for room event")
+                    ev = await asyncio.wait_for(ra.next_event(), timeout=rem)
+                    if ev is None:
+                        raise AssertionError("room event stream closed unexpectedly")
+                    if pred(ev):
+                        return ev
+                    seen_events.append(ev)
+
+            ev_b = await _wait_for_ra(lambda e: e.type == "peer_verified" and e.peer_id == rb.peer_id)
+            ev_c = await _wait_for_ra(lambda e: e.type == "peer_verified" and e.peer_id == rc.peer_id)
+            self.assertIsNotNone(ev_b.public_keys)
+            self.assertEqual(ev_b.public_keys.ed25519, id_b.ed_pub())
+            self.assertEqual(ev_b.public_keys.mldsa65, id_b.mldsa_pub())
+            self.assertEqual(ev_c.public_keys.ed25519, id_c.ed_pub())
+
+            pks = ra.peer_public_keys(rb.peer_id)
+            self.assertIsNotNone(pks)
+            self.assertEqual(pks.ed25519, id_b.ed_pub())
+            info = ra.peer_identity(rb.peer_id)
+            self.assertIsNotNone(info)
+            self.assertEqual(info.public_keys.mldsa65, id_b.mldsa_pub())
+            self.assertEqual(ra.peer_transport(rb.peer_id), "signaling")
+            await _wait_for_ra(lambda e: e.type == "peer_transport_changed" and e.peer_id == rb.peer_id and e.transport == "signaling")
+
+            await _wait_for_event(rb, lambda e: e.type == "peer_verified" and e.peer_id == ra.peer_id)
+            await _wait_for_event(rc, lambda e: e.type == "peer_verified" and e.peer_id == ra.peer_id)
+
+            await ra.send_json_to(rb.peer_id, {"only": "b"})
+            msg_b = await _wait_for_event(rb, lambda e: e.type == "message")
+            self.assertEqual(msg_b.payload, {"only": "b"})
+
+            await ra.send_binary_to(rb.peer_id, b"\x01\x02\x03\x04")
+            bin_b = await _wait_for_event(rb, lambda e: e.type == "binary")
+            self.assertEqual(bin_b.data, b"\x01\x02\x03\x04")
+
+            with self.assertRaises((TimeoutError, AssertionError)):
+                await _wait_for_event(rc, lambda e: e.type in ("message", "binary"), timeout=0.3)
+
+            with self.assertRaises(PeerNotFoundError):
+                await ra.send_json_to("0" * 32, {"nope": True})
+            with self.assertRaises(PeerNotFoundError):
+                await ra.send_binary_to("0" * 32, b"x")
+        finally:
+            for r in (ra, rb, rc):
+                if r is not None:
+                    await r.close()
+            sec.dispose()
+            cfg.dispose()
+            await relay.stop()
+
+    async def test_relay_error_fatal_pause_and_wake(self) -> None:
+        for close_on_reject in (True, False):
+            relay = _TestRelay()
+            relay.reject_next_code = "room-full"
+            relay.close_on_reject = close_on_reject
+            await relay.start()
+            cfg = NamespaceConfig("parity-py-wake")
+            sec = RoomSecret.generate()
+            room = None
+            try:
+                room = await Room.connect(RoomOptions(config=cfg, secret=sec, ws_url=relay.url, peer_id=generate_peer_id()))
+                # Drain initial connecting/joined status events before testing wake reconnect.
+                await _wait_for_event(
+                    room,
+                    lambda e: e.type == "connection_status" and e.status is not None and e.status.state == "joined",
+                )
+                ev = await _wait_for_event(room, lambda e: e.type == "relay_error")
+                self.assertEqual(ev.code, "room-full")
+                if close_on_reject:
+                    await _wait_for_event(room, lambda e: e.type == "ws_closed")
+                await asyncio.sleep(0.25)
+                self.assertEqual(relay.join_count, 1)
+                await room.wake()
+                await _wait_for_event(
+                    room,
+                    lambda e: e.type == "connection_status" and e.status is not None and e.status.state == "joined" and e.status.active_endpoints == 1,
+                )
+                for _ in range(50):
+                    if relay.join_count >= 2:
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertGreaterEqual(relay.join_count, 2)
+            finally:
+                if room is not None:
+                    await room.close()
+                sec.dispose()
+                cfg.dispose()
+                await relay.stop()
+
+    async def test_mailbox_cursors_replay_shared_provider_origin_401_and_turn(self) -> None:
+        lock = threading.Lock()
+        state: dict = {
+            "mint_calls": 0,
+            "mint_origins": [],
+            "valid_token": "tok-1",
+            "rooms": {},
+            "turn_calls": 0,
+            "turn_origins": [],
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def _send_json(self, code: int, obj: dict) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                u = urlparse(self.path)
+                origin = self.headers.get("Origin")
+                if u.path == "/mailbox-credentials":
+                    time.sleep(0.05)
+                    with lock:
+                        state["mint_calls"] += 1
+                        state["mint_origins"].append(origin)
+                        tok = f"tok-{state['mint_calls']}"
+                        state["valid_token"] = tok
+                    self._send_json(200, {"token": tok, "ttl": 3600})
+                    return
+                if u.path == "/turn-credentials":
+                    with lock:
+                        state["turn_calls"] += 1
+                        state["turn_origins"].append(origin)
+                    self._send_json(
+                        200,
+                        {
+                            "urls": ["stun:ignored.example:3478", "turns:turn.example:5349?transport=tcp"],
+                            "username": "u1",
+                            "credential": "secret-cred",
+                            "ttl": 3600,
+                        },
+                    )
+                    return
+                if u.path.startswith("/mailbox/v1/rooms/") and u.path.endswith("/messages"):
+                    auth = self.headers.get("Authorization", "")
+                    with lock:
+                        expected = f"Bearer {state['valid_token']}"
+                    if auth != expected:
+                        self._send_json(401, {"error": "unauthorized"})
+                        return
+                    rid = u.path.split("/")[4]
+                    qs = parse_qs(u.query)
+                    after = int(qs.get("after", ["0"])[0]) if qs.get("after") else 0
+                    before = int(qs.get("before", ["0"])[0]) if qs.get("before") else None
+                    limit = int(qs.get("limit", ["50"])[0])
+                    with lock:
+                        all_items = list(state["rooms"].get(rid, []))
+                    if not all_items:
+                        self._send_json(404, {"error": "not_found"})
+                        return
+                    oldest = all_items[0][0]
+                    latest = all_items[-1][0]
+                    filtered = [
+                        (seq, b64)
+                        for seq, b64 in all_items
+                        if seq > after and (before is None or seq < before)
+                    ]
+                    page = filtered[:limit]
+                    has_more = len(filtered) > limit
+                    self._send_json(
+                        200,
+                        {
+                            "messages": [{"seq": str(s), "payload": p} for s, p in page],
+                            "oldest_seq": str(oldest),
+                            "latest_seq": str(latest),
+                            "has_more": has_more,
+                        },
+                    )
+                    return
+                self._send_json(404, {"error": "unknown"})
+
+            def do_POST(self):
+                u = urlparse(self.path)
+                if u.path.startswith("/mailbox/v1/rooms/") and u.path.endswith("/messages"):
+                    auth = self.headers.get("Authorization", "")
+                    with lock:
+                        expected = f"Bearer {state['valid_token']}"
+                    if auth != expected:
+                        self._send_json(401, {"error": "unauthorized"})
+                        return
+                    cl = int(self.headers.get("Content-Length", "0"))
+                    body = self.rfile.read(cl)
+                    rid = u.path.split("/")[4]
+                    with lock:
+                        lst = state["rooms"].setdefault(rid, [])
+                        seq = (lst[-1][0] + 1) if lst else 5
+                        lst.append((seq, base64.b64encode(body).decode("ascii")))
+                    self._send_json(200, {"seq": str(seq)})
+                    return
+                self._send_json(404, {"error": "unknown"})
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        base_url = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        cfg = NamespaceConfig("parity-py-mbx")
+        sec = RoomSecret.generate()
+        try:
+            provider = OpenMintMailboxTokenProvider(origin_header="https://app.example")
+            self.assertIn("redacted", repr(MailboxToken(token="top-secret", expires_at=time.time() + 60)))
+
+            # 15 concurrent rooms share 1 mint
+            clients = [
+                MailboxClient(
+                    base_url,
+                    cfg,
+                    RoomSecret.generate(),
+                    endpoints=[MailboxEndpoint(base_url=base_url, origin_header="https://app.example", token_provider=provider)],
+                )
+                for _ in range(15)
+            ]
+            await asyncio.gather(*(c.poll_messages() for c in clients))
+            with lock:
+                self.assertEqual(state["mint_calls"], 1)
+                self.assertEqual(state["mint_origins"], ["https://app.example"])
+            for c in clients:
+                c.dispose()
+
+            # Envelopes, cursor export/import, replay + gap detection, 401 refresh
+            c1 = MailboxClient(
+                base_url,
+                cfg,
+                sec,
+                endpoints=[MailboxEndpoint(base_url=base_url, origin_header="https://app.example", token_provider=provider)],
+            )
+            await c1.deposit_json({"n": 1})
+            await c1.deposit_json({"n": 2})
+            await c1.deposit_json({"n": 3})
+
+            # Force server token rotation -> client invalidates and retries on 401
+            with lock:
+                state["valid_token"] = "tok-rotated"
+            envs = await c1.poll_messages()
+            self.assertEqual(len(envs), 3)
+            self.assertEqual([e.seq for e in envs], ["5", "6", "7"])
+            self.assertTrue(all(e.bucket for e in envs))
+            self.assertEqual(envs[0].payload.get("payload"), {"n": 1})
+            saved = c1.export_cursors_json()
+            self.assertTrue(saved)
+
+            c2 = MailboxClient(
+                base_url,
+                cfg,
+                sec,
+                cursors_json=saved,
+                endpoints=[MailboxEndpoint(base_url=base_url, origin_header="https://app.example", token_provider=provider)],
+            )
+            self.assertEqual(await c2.poll_messages(), [])
+
+            page = await c2.replay(bucket=envs[0].bucket, after="4", limit=2)
+            self.assertEqual([e.seq for e in page.items], ["5", "6"])
+            self.assertTrue(page.has_more)
+            self.assertFalse(page.gap)
+
+            gap_page = await c2.replay(bucket=envs[0].bucket, after="2", limit=10)
+            self.assertTrue(gap_page.gap)
+            self.assertEqual([e.seq for e in gap_page.items], ["5", "6", "7"])
+
+            # Custom provider redaction & caching
+            custom_calls = 0
+
+            async def _fetch(_url: str, _room: str | None) -> MailboxToken:
+                nonlocal custom_calls
+                custom_calls += 1
+                return MailboxToken(token="custom-tok", expires_at=time.time() + 300)
+
+            cp = CustomMailboxTokenProvider(_fetch)
+            t1 = await cp.token(base_url)
+            t2 = await cp.token(base_url)
+            self.assertEqual(t1.token, t2.token)
+            self.assertEqual(custom_calls, 1)
+            await cp.invalidate(base_url, failed_token="other")
+            await cp.token(base_url)
+            self.assertEqual(custom_calls, 1)
+
+            # Cancelled mint leader must not poison concurrent live waiter
+            async def _slow_fetch(_url: str, _room: str | None) -> MailboxToken:
+                await asyncio.sleep(0.1)
+                return MailboxToken(token="live-tok", expires_at=time.time() + 300)
+
+            cp2 = CustomMailboxTokenProvider(_slow_fetch)
+            t_leader = asyncio.create_task(cp2.token(base_url))
+            t_waiter = asyncio.create_task(cp2.token(base_url))
+            await asyncio.sleep(0.02)
+            t_leader.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await t_leader
+            self.assertEqual((await t_waiter).token, "live-tok")
+
+            # Huge decimal seq comparison and ASCII digit validation
+            from ap2p.mailbox import _cmp_dec_seq, _inc_dec_seq, _is_ascii_digits
+            self.assertFalse(_is_ascii_digits("²"))
+            huge = "9" * 4500
+            self.assertEqual(_inc_dec_seq(huge), "1" + "0" * 4500)
+            self.assertEqual(_cmp_dec_seq(_inc_dec_seq(huge), huge), 1)
+            self.assertEqual(_cmp_dec_seq("005", "5"), 0)
+            self.assertNotIn("secret", repr(c1))
+
+            c1.dispose()
+            c2.dispose()
+
+            # TURN credentials provider
+            tp = TurnCredentialsProvider(base_url, origin_header="https://app.example")
+            s1 = await tp.servers()
+            s2 = await tp.servers()
+            self.assertEqual(len(s1), 1)
+            self.assertEqual(s1[0].urls, ["turns:turn.example:5349?transport=tcp"])
+            self.assertNotIn("secret-cred", repr(s1[0]))
+            self.assertNotIn("secret-cred", repr(tp))
+            self.assertEqual(len(s2), 1)
+            with lock:
+                self.assertEqual(state["turn_calls"], 1)
+                self.assertEqual(state["turn_origins"], ["https://app.example"])
+        finally:
+            sec.dispose()
+            cfg.dispose()
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

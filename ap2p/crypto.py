@@ -13,9 +13,18 @@ class Ap2pError(Exception):
     pass
 
 
+class PeerNotFoundError(Ap2pError):
+    def __init__(self, peer_id: str) -> None:
+        super().__init__(f"peer not found: {peer_id}")
+        self.peer_id = peer_id
+
+
 def _wrap(fn, *args, **kwargs):
     try:
         return fn(*args, **kwargs)
+    except ffi.FfiError.PeerNotFound as exc:
+        pid = getattr(exc, "peer_id", str(exc))
+        raise PeerNotFoundError(pid) from exc
     except ffi.FfiError as exc:
         raise Ap2pError(str(exc)) from exc
 
@@ -30,6 +39,66 @@ CAP_ALL = CAP_ROOM | CAP_SESSION | CAP_MAILBOX
 class Fingerprint:
     hex: str
     emoji: str
+
+
+def _b64url_decode(s: str) -> bytes:
+    rem = len(s) % 4
+    padded = s + ("=" * (4 - rem) if rem else "")
+    return base64.urlsafe_b64decode(padded.encode("ascii"))
+
+
+@dataclass(frozen=True)
+class PeerPublicKeys:
+    ed25519: bytes
+    mldsa65: bytes
+    ed25519_b64url: str
+    mldsa65_b64url: str
+    root_ed25519: Optional[bytes] = None
+    root_mldsa65: Optional[bytes] = None
+    root_ed25519_b64url: Optional[str] = None
+    root_mldsa65_b64url: Optional[str] = None
+
+    @property
+    def effective_ed25519(self) -> bytes:
+        return self.root_ed25519 if self.root_ed25519 is not None else self.ed25519
+
+    @property
+    def effective_mldsa65(self) -> bytes:
+        return self.root_mldsa65 if self.root_mldsa65 is not None else self.mldsa65
+
+    @classmethod
+    def from_json(cls, raw: str) -> PeerPublicKeys:
+        obj = json.loads(raw)
+        ed_b64 = str(obj["ed_pub"])
+        ml_b64 = str(obj["mldsa_pub"])
+        r_ed_b64 = obj.get("root_ed_pub")
+        r_ml_b64 = obj.get("root_mldsa_pub")
+        return cls(
+            ed25519=_b64url_decode(ed_b64),
+            mldsa65=_b64url_decode(ml_b64),
+            ed25519_b64url=ed_b64,
+            mldsa65_b64url=ml_b64,
+            root_ed25519=_b64url_decode(r_ed_b64) if r_ed_b64 else None,
+            root_mldsa65=_b64url_decode(r_ml_b64) if r_ml_b64 else None,
+            root_ed25519_b64url=r_ed_b64,
+            root_mldsa65_b64url=r_ml_b64,
+        )
+
+
+@dataclass(frozen=True)
+class PeerIdentityInfo:
+    fingerprint: Fingerprint
+    public_keys: PeerPublicKeys
+    delegation: Optional[PeerDelegationInfo] = None
+
+
+@dataclass(frozen=True)
+class RoomConnectionStatus:
+    state: str  # "connecting" | "joined" | "reconnecting" | "closed"
+    active_endpoints: int = 0
+    total_endpoints: int = 0
+    attempt: int = 0
+    reason: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -182,6 +251,16 @@ class HybridIdentity:
     @classmethod
     def from_seed_b64url(cls, seed_b64url: str, cfg: NamespaceConfig) -> HybridIdentity:
         return cls(_wrap(ffi.FfiHybridIdentity.from_seed_b64url, seed_b64url, cfg.raw))
+
+    @classmethod
+    def from_key_seeds(cls, ed_seed: bytes, mldsa_seed: bytes) -> HybridIdentity:
+        return cls(_wrap(ffi.FfiHybridIdentity.from_key_seeds, bytes(ed_seed), bytes(mldsa_seed)))
+
+    @classmethod
+    def from_key_seeds_b64url(cls, ed_seed_b64url: str, mldsa_seed_b64url: str) -> HybridIdentity:
+        return cls(
+            _wrap(ffi.FfiHybridIdentity.from_key_seeds_b64url, ed_seed_b64url, mldsa_seed_b64url)
+        )
 
     def ed_pub(self) -> bytes:
         return _wrap(self._raw.ed_pub)

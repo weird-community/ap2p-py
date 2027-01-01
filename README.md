@@ -13,7 +13,8 @@ Python runtime dependencies.
 ## Highlights
 
 - **White-label only:** callers must supply an explicit `namespace`.
-- **Hybrid post-quantum E2E:** `X25519 + ML-KEM-1024`, `Ed25519 + ML-DSA-65`, 60-digit safety numbers, `Room`, `Session`, and `MailboxClient` with adaptive slow-link replay.
+- **Hybrid post-quantum E2E:** `X25519 + ML-KEM-1024`, `Ed25519 + ML-DSA-65`, 60-digit safety numbers, `HybridIdentity.from_key_seeds` raw seed import, verified peer public keys (`peer_public_keys` / `peer_identity`), pairwise unicast (`send_json_to` / `send_binary_to` / `send_blob`), `Room` with auto-reconnect, `wake()`, `relay_error`, `connection_status`, and `peer_transport_changed`, `Session`, and `MailboxClient` with persistent cursors, `(bucket, seq)` envelopes, paged `replay()`, shared coalescing token providers (`OpenMintMailboxTokenProvider`, `CustomMailboxTokenProvider`), `origin_header`, and adaptive slow-link replay.
+- **TURN credentials helper:** `TurnCredentialsProvider` fetches and caches time-limited `turn:`/`turns:` ICE servers with redacted string formatting.
 - **Private by default:** `ip_privacy="trusted_direct"` with default-deny `allows_direct`, plus `"turn_only"` and `"ws_only"`.
 - **Sealed anti-rollback custody:** `KeyfileCustody` (`0600` POSIX permissions, atomic writes, `asyncio.Lock`, `SealedStateGuard`).
 - **Proxy support for `ws_only`:** SOCKS5 (RFC 1928 `ATYP=0x03`) and HTTP `CONNECT` via `ProxyConfig`.

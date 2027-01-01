@@ -18,10 +18,15 @@ from .crypto import (
     MediaRtcPolicy,
     NamespaceConfig,
     PeerDelegationInfo,
+    PeerIdentityInfo,
+    PeerNotFoundError,
+    PeerPublicKeys,
     RevocationStore,
+    RoomConnectionStatus,
     RoomSecret,
     _wrap,
 )
+from .pins import BlobSender, DEFAULT_BLOB_CHUNK_SIZE
 from .transport import AsyncWebSocket, ProxyConfig
 
 MAX_ROSTER_PEERS = 4096
@@ -29,6 +34,10 @@ MAX_DATA_EVENTS = 512
 MAX_RTC_QUEUE = 512
 MULTI_CONNECT_SETTLE_S = 0.25
 _PEER_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_FATAL_RELAY_ERROR_CODES = frozenset({
+    "room-full", "too-many-rooms", "origin-not-allowed",
+    "invalid-room", "invalid-peer", "app-suspended",
+})
 
 
 def _is_valid_peer_id(s: Any) -> bool:
@@ -97,7 +106,13 @@ class RoomEvent:
     type: str
     peer_id: Optional[str] = None
     identity: Optional[Fingerprint] = None
+    public_keys: Optional[PeerPublicKeys] = None
     delegation: Optional[PeerDelegationInfo] = None
+    transport: Optional[str] = None
+    status: Optional[RoomConnectionStatus] = None
+    code: Optional[str] = None
+    message: Optional[str] = None
+    endpoint_index: Optional[int] = None
     root: Optional[Fingerprint] = None
     tombstone: Optional[dict[str, Any]] = None
     payload: Any = None
@@ -184,6 +199,8 @@ class RoomOptions:
     allows_direct: Callable[[str, Optional[Fingerprint]], bool] = field(
         default=lambda _p, _id: False
     )
+    auto_reconnect: bool = True
+    max_reconnect_delay_s: float = 30.0
 
     def resolve_endpoints(self) -> list[RoomEndpoint]:
         if self.endpoints:
@@ -276,6 +293,17 @@ class Room:
         self._last_rev_gen = 0
         self._cached_revocations_json: Optional[str] = None
         self._open_sockets: dict[int, AsyncWebSocket] = {}
+        self._socket_opened_at: dict[int, float] = {}
+        self._connecting_eps: set[int] = set()
+        self._reconnect_tasks: dict[int, asyncio.Task[None]] = {}
+        self._reconnect_attempts: dict[int, int] = {}
+        self._fatal_eps: set[int] = set()
+        self._peer_transports: dict[str, str] = {}
+        self._peer_fps: dict[str, Fingerprint] = {}
+        self._peer_keys: dict[str, PeerPublicKeys] = {}
+        self._resolved_endpoints: list[RoomEndpoint] = []
+        self._auto_reconnect = options.auto_reconnect
+        self._max_reconnect_delay_s = max(0.25, float(options.max_reconnect_delay_s))
         self._endpoint_rosters: dict[int, list[str]] = {}
         self._pending_initial = total_endpoints
         self._rtc_factory = options.rtc_factory
@@ -360,7 +388,9 @@ class Room:
                 engine.dispose()
                 raise exc
         room = cls(engine, options, len(resolved), loop)
+        room._resolved_endpoints = resolved
         room._last_rev_gen = init_rev_gen
+        room._events.put_nowait(RoomEvent(type="connection_status", status=RoomConnectionStatus(state="connecting")))
         done_ev = asyncio.Event()
         settled = 0
         last_err: Optional[BaseException] = None
@@ -368,6 +398,7 @@ class Room:
 
         async def _dial_one(idx: int, ep: RoomEndpoint) -> None:
             nonlocal settled, last_err, settle_handle
+            room._connecting_eps.add(idx)
             try:
                 ws = await AsyncWebSocket.connect(
                     ep.ws_url,
@@ -375,32 +406,39 @@ class Room:
                     origin_header=ep.origin_header,
                     proxy=ep.proxy,
                 )
-                if room._closed:
+                if room._closed or idx in room._fatal_eps or idx in room._open_sockets:
                     try:
                         await ws.close()
                     except Exception:
                         pass
                     return
                 await ws.send_text(json.dumps({"t": "join", "room": room.room_id, "peer": pid}))
-                if room._closed:
+                if room._closed or idx in room._fatal_eps or idx in room._open_sockets:
                     try:
                         await ws.close()
                     except Exception:
                         pass
                     return
                 room._open_sockets[idx] = ws
+                room._socket_opened_at[idx] = time.monotonic()
                 room._tasks.append(asyncio.create_task(room._read_loop(idx, ws)))
             except BaseException as exc:
                 last_err = exc
                 if done_ev.is_set():
                     room._pending_initial = max(0, room._pending_initial - 1)
-                    if not room._closed and not room._open_sockets and room._pending_initial == 0:
+                    room._connecting_eps.discard(idx)
+                    if not room._closed and room._auto_reconnect and idx not in room._fatal_eps:
+                        room._schedule_reconnect(idx)
+                    elif not room._closed and not room._open_sockets and room._pending_initial == 0 and not room._reconnect_tasks:
                         room._emit_ws_closed_once()
                     return
             else:
                 if done_ev.is_set():
                     room._pending_initial = max(0, room._pending_initial - 1)
+                    room._connecting_eps.discard(idx)
                     return
+            finally:
+                room._connecting_eps.discard(idx)
 
             room._pending_initial = max(0, room._pending_initial - 1)
             settled += 1
@@ -426,6 +464,11 @@ class Room:
             await room.close()
             raise
 
+        room._emit_joined_status()
+        if room._auto_reconnect:
+            for idx in range(len(resolved)):
+                if idx not in room._open_sockets and idx not in room._connecting_eps and idx not in room._fatal_eps:
+                    room._schedule_reconnect(idx)
         room._tasks.append(asyncio.create_task(room._rtc_loop()))
         room._tasks.append(asyncio.create_task(room._tick_loop()))
         return room
@@ -442,10 +485,150 @@ class Room:
     async def next_event(self) -> Optional[RoomEvent]:
         return await self._events.get()
 
-    def _emit_ws_closed_once(self) -> None:
+    def _emit_ws_closed_once(self, reason: str = "ws_closed") -> None:
         if not self._closed and not self._ws_closed_emitted:
             self._ws_closed_emitted = True
+            self._events.put_nowait(RoomEvent(type="connection_status", status=RoomConnectionStatus(state="closed", reason=reason)))
             self._events.put_nowait(RoomEvent(type="ws_closed"))
+
+    def _emit_joined_status(self) -> None:
+        if self._closed:
+            return
+        self._ws_closed_emitted = False
+        self._events.put_nowait(
+            RoomEvent(
+                type="connection_status",
+                status=RoomConnectionStatus(
+                    state="joined",
+                    active_endpoints=len(self._open_sockets),
+                    total_endpoints=len(self._resolved_endpoints),
+                ),
+            )
+        )
+
+    def _refresh_peer_transport(self, remote: str) -> None:
+        if self._closed:
+            return
+        t = _wrap(self._engine.peer_transport, remote)
+        if t is None:
+            self._peer_transports.pop(remote, None)
+            return
+        if self._peer_transports.get(remote) != t:
+            self._peer_transports[remote] = t
+            self._events.put_nowait(
+                RoomEvent(type="peer_transport_changed", peer_id=remote, transport=t)
+            )
+
+    def _schedule_reconnect(self, idx: int) -> None:
+        if (
+            self._closed
+            or not self._auto_reconnect
+            or idx in self._fatal_eps
+            or idx in self._open_sockets
+            or idx in self._connecting_eps
+            or idx in self._reconnect_tasks
+            or idx < 0
+            or idx >= len(self._resolved_endpoints)
+        ):
+            return
+        import random
+        attempt = self._reconnect_attempts.get(idx, 0) + 1
+        self._reconnect_attempts[idx] = attempt
+        if not self._open_sockets:
+            self._events.put_nowait(
+                RoomEvent(type="connection_status", status=RoomConnectionStatus(state="reconnecting", attempt=attempt))
+            )
+        base = min(self._max_reconnect_delay_s, 0.5 * (2.0 ** max(0, attempt - 1)))
+        delay = max(0.1, base * (0.75 + 0.5 * random.random()))
+
+        async def _run() -> None:
+            try:
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                return
+            self._reconnect_tasks.pop(idx, None)
+            await self._attempt_reconnect(idx)
+
+        self._reconnect_tasks[idx] = asyncio.create_task(_run())
+
+    async def _attempt_reconnect(self, idx: int) -> None:
+        if self._closed or idx in self._fatal_eps or idx in self._open_sockets or idx in self._connecting_eps:
+            return
+        ep = self._resolved_endpoints[idx]
+        self._connecting_eps.add(idx)
+        created: Optional[AsyncWebSocket] = None
+        try:
+            ws = await AsyncWebSocket.connect(
+                ep.ws_url,
+                host_header=ep.host_header,
+                origin_header=ep.origin_header,
+                proxy=ep.proxy,
+            )
+            created = ws
+            if self._closed or idx in self._fatal_eps or idx in self._open_sockets:
+                self._connecting_eps.discard(idx)
+                await ws.close()
+                return
+            self._open_sockets[idx] = ws
+            self._socket_opened_at[idx] = time.monotonic()
+            await ws.send_text(json.dumps({"t": "join", "room": self.room_id, "peer": self.peer_id}))
+            if self._closed or idx in self._fatal_eps or self._open_sockets.get(idx) is not ws:
+                self._connecting_eps.discard(idx)
+                await ws.close()
+                return
+            self._connecting_eps.discard(idx)
+            self._emit_joined_status()
+            self._tasks.append(asyncio.create_task(self._read_loop(idx, ws)))
+        except Exception:
+            if created is not None:
+                if self._open_sockets.get(idx) is created:
+                    self._open_sockets.pop(idx, None)
+                    self._socket_opened_at.pop(idx, None)
+                try:
+                    await created.close()
+                except Exception:
+                    pass
+            self._connecting_eps.discard(idx)
+            if not self._closed and self._auto_reconnect and idx not in self._fatal_eps and idx not in self._open_sockets:
+                self._schedule_reconnect(idx)
+
+    async def wake(self) -> None:
+        if self._closed:
+            return
+        was_fatal = list(self._fatal_eps)
+        self._fatal_eps.clear()
+        had_fatal_roster = False
+        for idx in was_fatal:
+            old_ws = self._open_sockets.pop(idx, None)
+            self._socket_opened_at.pop(idx, None)
+            if self._endpoint_rosters.pop(idx, None) is not None:
+                had_fatal_roster = True
+            if old_ws is not None:
+                try:
+                    await old_ws.close()
+                except Exception:
+                    pass
+        if had_fatal_roster:
+            await self._sync_roster()
+        now = time.monotonic()
+        dead: list[tuple[int, AsyncWebSocket]] = []
+        for idx, ws in list(self._open_sockets.items()):
+            opened = self._socket_opened_at.get(idx)
+            if opened is not None and now - opened >= 10.0:
+                self._reconnect_attempts[idx] = 0
+            try:
+                await ws.send_text('{"t":"ping"}')
+            except Exception:
+                dead.append((idx, ws))
+        for idx, ws in dead:
+            await self._handle_endpoint_closed(idx, ws)
+        for idx in range(len(self._resolved_endpoints)):
+            if idx not in self._open_sockets:
+                t = self._reconnect_tasks.pop(idx, None)
+                if t is not None:
+                    t.cancel()
+                self._reconnect_attempts[idx] = 0
+                await self._attempt_reconnect(idx)
 
     def _union_roster(self) -> list[str]:
         keys = sorted(self._endpoint_rosters.keys())
@@ -467,7 +650,7 @@ class Room:
 
     async def _sync_roster(self) -> None:
         deferred: list[Callable[[], None]] = []
-        dead: list[int] = []
+        dead: list[tuple[int, AsyncWebSocket]] = []
         async with self._feed_lock:
             if self._closed:
                 return
@@ -476,18 +659,21 @@ class Room:
                 deferred,
                 dead,
             )
-        for idx in dead:
-            await self._handle_endpoint_closed(idx)
+        for idx, ws in dead:
+            await self._handle_endpoint_closed(idx, ws)
         for fn in deferred:
             try:
                 fn()
             except Exception:
                 pass
 
-    async def _handle_endpoint_closed(self, idx: int) -> None:
+    async def _handle_endpoint_closed(self, idx: int, ws_ref: Optional[AsyncWebSocket] = None) -> None:
         if self._closed:
             return
+        if ws_ref is not None and self._open_sockets.get(idx) is not ws_ref:
+            return
         ws = self._open_sockets.pop(idx, None)
+        self._socket_opened_at.pop(idx, None)
         if ws is not None:
             try:
                 await ws.close()
@@ -495,8 +681,10 @@ class Room:
                 pass
         if self._endpoint_rosters.pop(idx, None) is not None:
             await self._sync_roster()
-        if not self._open_sockets and self._pending_initial == 0:
-            self._emit_ws_closed_once()
+        if self._auto_reconnect and idx not in self._fatal_eps:
+            self._schedule_reconnect(idx)
+        elif not self._open_sockets and self._pending_initial == 0 and not self._reconnect_tasks and not self._connecting_eps:
+            self._emit_ws_closed_once("ws_closed" if not self._fatal_eps else "relay_rejected")
 
     async def _read_loop(self, idx: int, ws: AsyncWebSocket) -> None:
         try:
@@ -504,11 +692,11 @@ class Room:
                 text = await ws.recv_text()
                 if text is None:
                     break
-                await self._handle_ws_text(idx, text)
+                await self._handle_ws_text(idx, text, ws)
         except Exception:
             pass
         finally:
-            await self._handle_endpoint_closed(idx)
+            await self._handle_endpoint_closed(idx, ws)
 
     async def _tick_loop(self) -> None:
         last_ping = time.monotonic()
@@ -522,7 +710,7 @@ class Room:
                         gen = self._revocations.generation()
                         if gen != self._last_rev_gen:
                             deferred: list[Callable[[], None]] = []
-                            dead: list[int] = []
+                            dead: list[tuple[int, AsyncWebSocket]] = []
                             async with self._feed_lock:
                                 if not self._closed:
                                     raw = _wrap(
@@ -532,8 +720,8 @@ class Room:
                                     )
                                     self._last_rev_gen = gen
                                     await self._dispatch_cmds_locked(json.loads(raw), deferred, dead)
-                            for idx in dead:
-                                await self._handle_endpoint_closed(idx)
+                            for idx, ws in dead:
+                                await self._handle_endpoint_closed(idx, ws)
                             for fn in deferred:
                                 try:
                                     fn()
@@ -545,19 +733,24 @@ class Room:
                 now = time.monotonic()
                 if now - last_ping >= 20.0:
                     last_ping = now
-                    dead: list[int] = []
+                    dead_pings: list[tuple[int, AsyncWebSocket]] = []
                     for idx, ws in list(self._open_sockets.items()):
+                        opened = self._socket_opened_at.get(idx)
+                        if opened is not None and now - opened >= 10.0:
+                            self._reconnect_attempts[idx] = 0
                         try:
                             await ws.send_text('{"t":"ping"}')
                         except Exception:
-                            dead.append(idx)
-                    for idx in dead:
-                        await self._handle_endpoint_closed(idx)
+                            dead_pings.append((idx, ws))
+                    for idx, ws in dead_pings:
+                        await self._handle_endpoint_closed(idx, ws)
         except asyncio.CancelledError:
             pass
 
-    async def _handle_ws_text(self, idx: int, raw: str) -> None:
+    async def _handle_ws_text(self, idx: int, raw: str, ws_ref: Optional[AsyncWebSocket] = None) -> None:
         if self._closed:
+            return
+        if ws_ref is not None and self._open_sockets.get(idx) is not ws_ref:
             return
         try:
             msg = json.loads(raw)
@@ -566,7 +759,22 @@ class Room:
         if not isinstance(msg, dict):
             return
         t = msg.get("t")
+        if t == "error":
+            code = str(msg.get("code") or "unknown")
+            emsg = msg.get("message") if isinstance(msg.get("message"), str) else None
+            if code in _FATAL_RELAY_ERROR_CODES:
+                self._fatal_eps.add(idx)
+                rt = self._reconnect_tasks.pop(idx, None)
+                if rt is not None:
+                    rt.cancel()
+            else:
+                self._reconnect_attempts[idx] = max(1, self._reconnect_attempts.get(idx, 0) + 1)
+            self._events.put_nowait(
+                RoomEvent(type="relay_error", code=code, message=emsg, endpoint_index=idx)
+            )
+            return
         if t == "peers":
+            self._reconnect_attempts[idx] = 0
             raw_peers = msg.get("peers")
             if isinstance(raw_peers, list):
                 self._endpoint_rosters[idx] = [
@@ -619,11 +827,11 @@ class Room:
 
     async def _feed(self, payload: dict[str, Any]) -> None:
         deferred: list[Callable[[], None]] = []
-        dead: list[int] = []
+        dead: list[tuple[int, AsyncWebSocket]] = []
         async with self._feed_lock:
             await self._feed_locked(payload, deferred, dead)
-        for idx in dead:
-            await self._handle_endpoint_closed(idx)
+        for idx, ws in dead:
+            await self._handle_endpoint_closed(idx, ws)
         for fn in deferred:
             try:
                 fn()
@@ -634,19 +842,21 @@ class Room:
         self,
         payload: dict[str, Any],
         deferred: list[Callable[[], None]],
-        dead: list[int],
+        dead: list[tuple[int, AsyncWebSocket]],
     ) -> None:
         if self._closed:
             return
         now_ms = int(time.time() * 1000)
         cmds = json.loads(_wrap(self._engine.handle_input_json, now_ms, json.dumps(payload)))
         await self._dispatch_cmds_locked(cmds, deferred, dead)
+        if payload.get("type") in ("dc_open", "dc_closed") and isinstance(payload.get("peer_id"), str):
+            self._refresh_peer_transport(payload["peer_id"])
 
     async def _dispatch_cmds_locked(
         self,
         cmds: list[dict[str, Any]],
         deferred: list[Callable[[], None]],
-        dead: list[int],
+        dead: list[tuple[int, AsyncWebSocket]],
     ) -> None:
         promote: list[str] = []
         for cmd in cmds:
@@ -663,8 +873,7 @@ class Room:
                     try:
                         await ws.send_text(frame_str)
                     except Exception:
-                        if idx not in dead:
-                            dead.append(idx)
+                        dead.append((idx, ws))
             elif ct == "send_dc_text":
                 a = self._peers.get(cmd["to"])
                 if a is not None:
@@ -760,9 +969,16 @@ class Room:
                     except Exception:
                         pass
                 remote = cmd["peer_id"]
+                if fp is not None:
+                    self._peer_fps[remote] = fp
+                pk_raw = _wrap(self._engine.peer_public_keys_json, remote)
+                pks = PeerPublicKeys.from_json(pk_raw) if pk_raw is not None else None
+                if pks is not None:
+                    self._peer_keys[remote] = pks
                 self._events.put_nowait(
-                    RoomEvent(type="peer_verified", peer_id=remote, identity=fp, delegation=del_info)
+                    RoomEvent(type="peer_verified", peer_id=remote, identity=fp, public_keys=pks, delegation=del_info)
                 )
+                self._refresh_peer_transport(remote)
                 try:
                     if self._allows_direct(remote, fp) is True:
                         promote.append(remote)
@@ -792,8 +1008,12 @@ class Room:
                     )
                 )
             elif ct == "emit_peer_left":
+                pid_left = cmd["peer_id"]
+                self._peer_transports.pop(pid_left, None)
+                self._peer_fps.pop(pid_left, None)
+                self._peer_keys.pop(pid_left, None)
                 self._events.put_nowait(
-                    RoomEvent(type="peer_left", peer_id=cmd["peer_id"])
+                    RoomEvent(type="peer_left", peer_id=pid_left)
                 )
             elif ct == "emit_message":
                 self._events.put_nowait(
@@ -824,6 +1044,7 @@ class Room:
                         allow_direct=bool(cmd["allow_direct"]),
                     )
                 )
+                self._refresh_peer_transport(cmd["peer_id"])
             elif ct == "emit_media_epoch_changed":
                 self._events.put_nowait(
                     RoomEvent(
@@ -869,6 +1090,89 @@ class Room:
         await self._feed(
             {"type": "send_binary", "data_b64": base64.b64encode(data).decode("ascii")}
         )
+
+    async def _flush_pending_commands_locked(
+        self,
+        deferred: list[Callable[[], None]],
+        dead: list[tuple[int, AsyncWebSocket]],
+    ) -> None:
+        if self._closed:
+            return
+        try:
+            raw = _wrap(self._engine.drain_pending_commands_json)
+            cmds = json.loads(raw)
+            if cmds:
+                await self._dispatch_cmds_locked(cmds, deferred, dead)
+        except Exception:
+            pass
+
+    async def send_json_to(self, to: str, payload: Any) -> None:
+        if self._closed:
+            raise Ap2pError("room closed")
+        deferred: list[Callable[[], None]] = []
+        dead: list[tuple[int, AsyncWebSocket]] = []
+        async with self._feed_lock:
+            try:
+                raw = _wrap(self._engine.send_json_to_json, int(time.time() * 1000), to, json.dumps(payload))
+                await self._dispatch_cmds_locked(json.loads(raw), deferred, dead)
+            except BaseException:
+                await self._flush_pending_commands_locked(deferred, dead)
+                raise
+        for idx, ws in dead:
+            await self._handle_endpoint_closed(idx, ws)
+        for fn in deferred:
+            try:
+                fn()
+            except Exception:
+                pass
+
+    async def send_binary_to(self, to: str, data: bytes) -> None:
+        if self._closed:
+            raise Ap2pError("room closed")
+        deferred: list[Callable[[], None]] = []
+        dead: list[tuple[int, AsyncWebSocket]] = []
+        async with self._feed_lock:
+            try:
+                raw = _wrap(self._engine.send_binary_to_json, int(time.time() * 1000), to, bytes(data))
+                await self._dispatch_cmds_locked(json.loads(raw), deferred, dead)
+            except BaseException:
+                await self._flush_pending_commands_locked(deferred, dead)
+                raise
+        for idx, ws in dead:
+            await self._handle_endpoint_closed(idx, ws)
+        for fn in deferred:
+            try:
+                fn()
+            except Exception:
+                pass
+
+    async def send_blob(self, to: str, plaintext: bytes, chunk_size: int = DEFAULT_BLOB_CHUNK_SIZE) -> BlobSender:
+        sender = BlobSender(to, plaintext, chunk_size)
+        await self.send_binary_to(to, sender.offer_frame())
+        return sender
+
+    def peer_public_keys(self, peer_id: str) -> Optional[PeerPublicKeys]:
+        if self._closed:
+            return None
+        cached = self._peer_keys.get(peer_id)
+        if cached is not None:
+            return cached
+        raw = _wrap(self._engine.peer_public_keys_json, peer_id)
+        return PeerPublicKeys.from_json(raw) if raw is not None else None
+
+    def peer_identity(self, peer_id: str) -> Optional[PeerIdentityInfo]:
+        if self._closed:
+            return None
+        fp = self._peer_fps.get(peer_id)
+        pks = self.peer_public_keys(peer_id)
+        if fp is None or pks is None:
+            return None
+        return PeerIdentityInfo(fingerprint=fp, public_keys=pks, delegation=self.peer_delegation(peer_id))
+
+    def peer_transport(self, peer_id: str) -> Optional[str]:
+        if self._closed:
+            return None
+        return _wrap(self._engine.peer_transport, peer_id)
 
     async def set_peer_direct_trust(self, peer_id: str, trusted: bool) -> None:
         await self._feed(
@@ -927,10 +1231,12 @@ class Room:
         if self._closed:
             raise Ap2pError("room closed")
         deferred: list[Callable[[], None]] = []
-        dead: list[int] = []
-        async with self._lock:
+        dead: list[tuple[int, AsyncWebSocket]] = []
+        async with self._feed_lock:
             cmds_json = _wrap(self._engine.rotate_media_epoch_json, int(time.time() * 1000))
             await self._dispatch_cmds_locked(json.loads(cmds_json), deferred, dead)
+        for idx, ws in dead:
+            await self._handle_endpoint_closed(idx, ws)
         for fn in deferred:
             try:
                 fn()
@@ -976,6 +1282,9 @@ class Room:
             pass
         for t in self._dial_tasks:
             t.cancel()
+        for t in list(self._reconnect_tasks.values()):
+            t.cancel()
+        self._reconnect_tasks.clear()
         for t in self._tasks:
             t.cancel()
         try:

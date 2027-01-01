@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+/build/
+/dist/
+*.egg-info/
+ap2p/_ffi/libap2p_ffi.*
+.venv/
+.DS_Store
+
+rust/target/

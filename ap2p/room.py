@@ -1,0 +1,1041 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional, Protocol, Sequence
+from urllib.parse import urlparse
+
+from ._ffi import ffi
+from .crypto import (
+    Ap2pError,
+    Fingerprint,
+    HybridIdentity,
+    MediaEpochKey,
+    MediaRtcPolicy,
+    NamespaceConfig,
+    PeerDelegationInfo,
+    RevocationStore,
+    RoomSecret,
+    _wrap,
+)
+from .transport import AsyncWebSocket, ProxyConfig
+
+MAX_ROSTER_PEERS = 4096
+MAX_DATA_EVENTS = 512
+MAX_RTC_QUEUE = 512
+MULTI_CONNECT_SETTLE_S = 0.25
+_PEER_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _is_valid_peer_id(s: Any) -> bool:
+    return isinstance(s, str) and bool(_PEER_ID_RE.match(s))
+
+
+def _is_onion_url(raw: str) -> bool:
+    try:
+        host = (urlparse(raw).hostname or "").rstrip(".").lower()
+        return host.endswith(".onion")
+    except Exception:
+        return ".onion" in raw.lower()
+
+
+@dataclass(frozen=True)
+class RoomEndpoint:
+    ws_url: str
+    host_header: Optional[str] = None
+    origin_header: Optional[str] = None
+    proxy: Optional[ProxyConfig] = None
+
+
+@dataclass(frozen=True)
+class IceCandidatePayload:
+    candidate: str
+    sdp_mid: Optional[str] = None
+    sdp_mline_index: Optional[int] = None
+
+
+class RtcCallbacks:
+    def __init__(
+        self,
+        *,
+        on_local_offer: Callable[[str], None],
+        on_local_answer: Callable[[str], None],
+        on_local_ice_candidate: Callable[[Optional[IceCandidatePayload]], None],
+        on_dc_open: Callable[[], None],
+        on_dc_closed: Callable[[], None],
+        on_dc_text: Callable[[str], None],
+        on_dc_binary: Callable[[bytes], None],
+    ) -> None:
+        self.on_local_offer = on_local_offer
+        self.on_local_answer = on_local_answer
+        self.on_local_ice_candidate = on_local_ice_candidate
+        self.on_dc_open = on_dc_open
+        self.on_dc_closed = on_dc_closed
+        self.on_dc_text = on_dc_text
+        self.on_dc_binary = on_dc_binary
+
+
+class RtcPeerAdapter(Protocol):
+    def create_offer(self) -> None: ...
+    def create_answer(self, remote_sdp: str) -> None: ...
+    def set_remote_answer(self, remote_sdp: str) -> None: ...
+    def add_ice_candidate(self, candidate: Optional[IceCandidatePayload]) -> None: ...
+    def send_text(self, text: str) -> None: ...
+    def send_binary(self, data: bytes) -> None: ...
+    def close(self) -> None: ...
+
+
+RtcFactory = Callable[[str, str, bool, bool, RtcCallbacks], RtcPeerAdapter]
+
+
+@dataclass
+class RoomEvent:
+    type: str
+    peer_id: Optional[str] = None
+    identity: Optional[Fingerprint] = None
+    delegation: Optional[PeerDelegationInfo] = None
+    root: Optional[Fingerprint] = None
+    tombstone: Optional[dict[str, Any]] = None
+    payload: Any = None
+    data: Optional[bytes] = None
+    id: Optional[str] = None
+    reason: Optional[str] = None
+    allow_direct: Optional[bool] = None
+    epoch: Optional[str] = None
+    gen: Optional[int] = None
+    purge_prior: Optional[bool] = None
+    count: Optional[int] = None
+
+    def __repr__(self) -> str:
+        if self.type == "message":
+            return f"RoomEvent(type='message', peer_id={self.peer_id!r}, payload=<redacted>)"
+        if self.type == "binary":
+            return f"RoomEvent(type='binary', peer_id={self.peer_id!r}, data=<redacted>)"
+        if self.type == "peer_verified":
+            return f"RoomEvent(type='peer_verified', peer_id={self.peer_id!r}, identity=<redacted>)"
+        if self.type == "identity_revoked":
+            return "RoomEvent(type='identity_revoked', root=<redacted>, tombstone=<redacted>)"
+        return (
+            f"RoomEvent(type={self.type!r}, peer_id={self.peer_id!r}, "
+            f"allow_direct={self.allow_direct!r}, count={self.count!r})"
+        )
+
+    __str__ = __repr__
+
+
+@dataclass(frozen=True)
+class CoverTrafficConfig:
+    enabled: Optional[bool] = None
+    schedule: Optional[str] = None
+    interval_ms: Optional[int] = None
+    jitter_ms: Optional[int] = None
+    min_pad_bytes: Optional[int] = None
+    max_pad_bytes: Optional[int] = None
+    max_bytes_per_sec: Optional[int] = None
+    suppress_when_active: Optional[bool] = None
+    shape_real_traffic: Optional[bool] = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.enabled is not None:
+            out["enabled"] = self.enabled
+        if self.schedule is not None:
+            out["schedule"] = self.schedule
+        if self.interval_ms is not None:
+            out["interval_ms"] = self.interval_ms
+        if self.jitter_ms is not None:
+            out["jitter_ms"] = self.jitter_ms
+        if self.min_pad_bytes is not None:
+            out["min_pad_bytes"] = self.min_pad_bytes
+        if self.max_pad_bytes is not None:
+            out["max_pad_bytes"] = self.max_pad_bytes
+        if self.max_bytes_per_sec is not None:
+            out["max_bytes_per_sec"] = self.max_bytes_per_sec
+        if self.suppress_when_active is not None:
+            out["suppress_when_active"] = self.suppress_when_active
+        if self.shape_real_traffic is not None:
+            out["shape_real_traffic"] = self.shape_real_traffic
+        return out
+
+
+@dataclass
+class RoomOptions:
+    config: NamespaceConfig
+    secret: RoomSecret
+    ws_url: str = ""
+    endpoints: Sequence[RoomEndpoint] = ()
+    peer_id: Optional[str] = None
+    identity: Optional[HybridIdentity] = None
+    ip_privacy: str = "trusted_direct"
+    has_turn_servers: bool = False
+    limits_json: Optional[str] = None
+    cover_traffic: Optional[CoverTrafficConfig] = None
+    host_header: Optional[str] = None
+    origin_header: Optional[str] = None
+    proxy: Optional[ProxyConfig] = None
+    allow_proxy_with_rtc: bool = False
+    revocations: Optional[RevocationStore] = None
+    pinned_roots: Sequence[str] = ()
+    rtc_factory: Optional[RtcFactory] = None
+    allows_direct: Callable[[str, Optional[Fingerprint]], bool] = field(
+        default=lambda _p, _id: False
+    )
+
+    def resolve_endpoints(self) -> list[RoomEndpoint]:
+        if self.endpoints:
+            multi = len(self.endpoints) > 1
+            resolved = [
+                RoomEndpoint(
+                    ws_url=ep.ws_url,
+                    host_header=ep.host_header if multi else (ep.host_header if ep.host_header is not None else self.host_header),
+                    origin_header=ep.origin_header if ep.origin_header is not None else self.origin_header,
+                    proxy=ep.proxy if ep.proxy is not None else self.proxy,
+                )
+                for ep in self.endpoints
+            ]
+        elif self.ws_url:
+            resolved = [
+                RoomEndpoint(
+                    ws_url=self.ws_url,
+                    host_header=self.host_header,
+                    origin_header=self.origin_header,
+                    proxy=self.proxy,
+                )
+            ]
+        else:
+            raise Ap2pError("at least one room endpoint is required")
+        any_proxy = any(ep.proxy is not None for ep in resolved)
+        for ep in resolved:
+            if not ep.ws_url or not ep.ws_url.strip():
+                raise Ap2pError("room endpoint ws_url must not be empty")
+            if _is_onion_url(ep.ws_url) and ep.proxy is None:
+                raise Ap2pError(".onion room endpoint requires a proxy")
+            if any_proxy and ep.proxy is None:
+                raise Ap2pError("cannot mix proxied and direct room endpoints")
+        return resolved
+
+
+class _BoundedEventQueue:
+    """Bounded queue for data events that never drops critical state events."""
+
+    def __init__(self, max_data: int = MAX_DATA_EVENTS) -> None:
+        self._max_data = max_data
+        self._state: list[RoomEvent] = []
+        self._data: list[RoomEvent] = []
+        self._dropped = 0
+        self._finished = False
+        self._waiter = asyncio.Event()
+
+    def put_nowait(self, ev: Optional[RoomEvent]) -> None:
+        if ev is None:
+            self._finished = True
+            self._waiter.set()
+            return
+        if self._finished:
+            return
+        if ev.type in ("message", "binary", "assembly_dropped", "identity_revoked"):
+            if len(self._data) >= self._max_data:
+                self._dropped += 1
+            else:
+                self._data.append(ev)
+        else:
+            self._state.append(ev)
+        self._waiter.set()
+
+    async def get(self) -> Optional[RoomEvent]:
+        while True:
+            if self._state:
+                return self._state.pop(0)
+            if self._dropped > 0:
+                c = self._dropped
+                self._dropped = 0
+                return RoomEvent(type="events_dropped", count=c)
+            if self._data:
+                return self._data.pop(0)
+            if self._finished:
+                return None
+            self._waiter.clear()
+            await self._waiter.wait()
+
+
+class Room:
+    def __init__(
+        self,
+        engine: Any,
+        options: RoomOptions,
+        total_endpoints: int,
+        loop: asyncio.AbstractEventLoop,
+    ) -> None:
+        self._engine = engine
+        self._cfg = options.config
+        self._revocations = options.revocations
+        self._last_rev_gen = 0
+        self._cached_revocations_json: Optional[str] = None
+        self._open_sockets: dict[int, AsyncWebSocket] = {}
+        self._endpoint_rosters: dict[int, list[str]] = {}
+        self._pending_initial = total_endpoints
+        self._rtc_factory = options.rtc_factory
+        self._allows_direct = options.allows_direct
+        self._loop = loop
+        self.room_id: str = _wrap(engine.room_id)
+        self.peer_id: str = _wrap(engine.self_peer_id)
+        self.pubsub_topic: str = _wrap(engine.pubsub_topic)
+        self._tick_s: float = max(0.05, float(_wrap(engine.recommended_tick_ms)) / 1000.0)
+        self._peers: dict[str, RtcPeerAdapter] = {}
+        self._events = _BoundedEventQueue()
+        self._rtc_queue: asyncio.Queue[Optional[dict[str, Any]]] = asyncio.Queue(maxsize=MAX_RTC_QUEUE)
+        self._feed_lock = asyncio.Lock()
+        self._closed = False
+        self._ws_closed_emitted = False
+        self._tasks: list[asyncio.Task[None]] = []
+        self._dial_tasks: list[asyncio.Task[None]] = []
+
+    @classmethod
+    async def connect(cls, options: RoomOptions) -> Room:
+        resolved = options.resolve_endpoints()
+        if any(ep.proxy is not None for ep in resolved) and options.ip_privacy != "ws_only" and not options.allow_proxy_with_rtc:
+            raise Ap2pError("proxy requires ip_privacy='ws_only' unless allow_proxy_with_rtc=True")
+        pid = options.peer_id or ffi.ffi_generate_peer_id()
+        now_ms = int(time.time() * 1000)
+        limits_json = options.limits_json
+        if options.cover_traffic is not None:
+            try:
+                parsed = json.loads(limits_json) if limits_json else {}
+            except Exception as exc:
+                raise Ap2pError(f"invalid limits_json: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise Ap2pError("limits_json must be a JSON object")
+            merged: dict[str, Any] = parsed
+            existing = merged.get("cover_traffic")
+            ct_map = dict(existing) if isinstance(existing, dict) else {}
+            ct_map.update(options.cover_traffic.to_dict())
+            if "enabled" not in ct_map:
+                ct_map["enabled"] = True
+            merged["cover_traffic"] = ct_map
+            limits_json = json.dumps(merged)
+        engine = _wrap(
+            ffi.FfiRoomEngine,
+            options.config.raw,
+            options.secret.raw,
+            pid,
+            options.identity.raw if options.identity is not None else None,
+            options.ip_privacy,
+            options.has_turn_servers,
+            limits_json,
+            now_ms,
+        )
+        loop = asyncio.get_running_loop()
+        init_rev_gen = 0
+        if options.revocations is not None:
+            for root_hex in options.pinned_roots:
+                options.revocations.pin_root(root_hex)
+            if options.identity is not None:
+                try:
+                    options.revocations.observe_root(options.identity.effective_fingerprint().hex)
+                except Exception:
+                    pass
+                local_del = options.identity.delegation()
+                if local_del is not None and options.revocations.is_cert_revoked(options.config, local_del):
+                    engine.dispose()
+                    raise Ap2pError("local delegated identity is revoked")
+            try:
+                _wrap(engine.import_revocations_store_json, now_ms, options.revocations.raw)
+                if options.identity is not None:
+                    try:
+                        _wrap(engine.export_revocations_into, options.revocations.raw)
+                    except Exception:
+                        pass
+                init_rev_gen = options.revocations.generation()
+            except Exception as exc:
+                engine.dispose()
+                raise exc
+        for root_hex in options.pinned_roots:
+            try:
+                _wrap(engine.pin_root, root_hex)
+            except Exception as exc:
+                engine.dispose()
+                raise exc
+        room = cls(engine, options, len(resolved), loop)
+        room._last_rev_gen = init_rev_gen
+        done_ev = asyncio.Event()
+        settled = 0
+        last_err: Optional[BaseException] = None
+        settle_handle: Optional[asyncio.TimerHandle] = None
+
+        async def _dial_one(idx: int, ep: RoomEndpoint) -> None:
+            nonlocal settled, last_err, settle_handle
+            try:
+                ws = await AsyncWebSocket.connect(
+                    ep.ws_url,
+                    host_header=ep.host_header,
+                    origin_header=ep.origin_header,
+                    proxy=ep.proxy,
+                )
+                if room._closed:
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+                    return
+                await ws.send_text(json.dumps({"t": "join", "room": room.room_id, "peer": pid}))
+                if room._closed:
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+                    return
+                room._open_sockets[idx] = ws
+                room._tasks.append(asyncio.create_task(room._read_loop(idx, ws)))
+            except BaseException as exc:
+                last_err = exc
+                if done_ev.is_set():
+                    room._pending_initial = max(0, room._pending_initial - 1)
+                    if not room._closed and not room._open_sockets and room._pending_initial == 0:
+                        room._emit_ws_closed_once()
+                    return
+            else:
+                if done_ev.is_set():
+                    room._pending_initial = max(0, room._pending_initial - 1)
+                    return
+
+            room._pending_initial = max(0, room._pending_initial - 1)
+            settled += 1
+            if settled == len(resolved):
+                if settle_handle is not None:
+                    settle_handle.cancel()
+                    settle_handle = None
+                done_ev.set()
+            elif len(resolved) > 1 and room._open_sockets and settle_handle is None:
+                settle_handle = loop.call_later(MULTI_CONNECT_SETTLE_S, done_ev.set)
+
+        dial_tasks = [asyncio.create_task(_dial_one(idx, ep)) for idx, ep in enumerate(resolved)]
+        room._dial_tasks = dial_tasks
+        try:
+            await done_ev.wait()
+            if not room._open_sockets:
+                raise last_err if last_err is not None else Ap2pError("all room endpoints failed")
+        except BaseException:
+            if settle_handle is not None:
+                settle_handle.cancel()
+            for t in dial_tasks:
+                t.cancel()
+            await room.close()
+            raise
+
+        room._tasks.append(asyncio.create_task(room._rtc_loop()))
+        room._tasks.append(asyncio.create_task(room._tick_loop()))
+        return room
+
+    def __aiter__(self) -> Room:
+        return self
+
+    async def __anext__(self) -> RoomEvent:
+        ev = await self._events.get()
+        if ev is None:
+            raise StopAsyncIteration
+        return ev
+
+    async def next_event(self) -> Optional[RoomEvent]:
+        return await self._events.get()
+
+    def _emit_ws_closed_once(self) -> None:
+        if not self._closed and not self._ws_closed_emitted:
+            self._ws_closed_emitted = True
+            self._events.put_nowait(RoomEvent(type="ws_closed"))
+
+    def _union_roster(self) -> list[str]:
+        keys = sorted(self._endpoint_rosters.keys())
+        max_len = max((len(self._endpoint_rosters[k]) for k in keys), default=0)
+        seen: set[str] = {self.peer_id}
+        out: list[str] = []
+        for pos in range(max_len):
+            for k in keys:
+                lst = self._endpoint_rosters[k]
+                if pos >= len(lst):
+                    continue
+                p = lst[pos]
+                if p not in seen and _is_valid_peer_id(p):
+                    seen.add(p)
+                    out.append(p)
+                    if len(out) >= MAX_ROSTER_PEERS:
+                        return out
+        return out
+
+    async def _sync_roster(self) -> None:
+        deferred: list[Callable[[], None]] = []
+        dead: list[int] = []
+        async with self._feed_lock:
+            if self._closed:
+                return
+            await self._feed_locked(
+                {"type": "roster_update", "peers": self._union_roster()},
+                deferred,
+                dead,
+            )
+        for idx in dead:
+            await self._handle_endpoint_closed(idx)
+        for fn in deferred:
+            try:
+                fn()
+            except Exception:
+                pass
+
+    async def _handle_endpoint_closed(self, idx: int) -> None:
+        if self._closed:
+            return
+        ws = self._open_sockets.pop(idx, None)
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+        if self._endpoint_rosters.pop(idx, None) is not None:
+            await self._sync_roster()
+        if not self._open_sockets and self._pending_initial == 0:
+            self._emit_ws_closed_once()
+
+    async def _read_loop(self, idx: int, ws: AsyncWebSocket) -> None:
+        try:
+            while not self._closed:
+                text = await ws.recv_text()
+                if text is None:
+                    break
+                await self._handle_ws_text(idx, text)
+        except Exception:
+            pass
+        finally:
+            await self._handle_endpoint_closed(idx)
+
+    async def _tick_loop(self) -> None:
+        last_ping = time.monotonic()
+        try:
+            while not self._closed:
+                await asyncio.sleep(self._tick_s)
+                if self._closed:
+                    break
+                if self._revocations is not None:
+                    try:
+                        gen = self._revocations.generation()
+                        if gen != self._last_rev_gen:
+                            deferred: list[Callable[[], None]] = []
+                            dead: list[int] = []
+                            async with self._feed_lock:
+                                if not self._closed:
+                                    raw = _wrap(
+                                        self._engine.sync_from_revocations_json,
+                                        int(time.time() * 1000),
+                                        self._revocations.raw,
+                                    )
+                                    self._last_rev_gen = gen
+                                    await self._dispatch_cmds_locked(json.loads(raw), deferred, dead)
+                            for idx in dead:
+                                await self._handle_endpoint_closed(idx)
+                            for fn in deferred:
+                                try:
+                                    fn()
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+                await self._feed({"type": "timer_tick"})
+                now = time.monotonic()
+                if now - last_ping >= 20.0:
+                    last_ping = now
+                    dead: list[int] = []
+                    for idx, ws in list(self._open_sockets.items()):
+                        try:
+                            await ws.send_text('{"t":"ping"}')
+                        except Exception:
+                            dead.append(idx)
+                    for idx in dead:
+                        await self._handle_endpoint_closed(idx)
+        except asyncio.CancelledError:
+            pass
+
+    async def _handle_ws_text(self, idx: int, raw: str) -> None:
+        if self._closed:
+            return
+        try:
+            msg = json.loads(raw)
+        except Exception:
+            return
+        if not isinstance(msg, dict):
+            return
+        t = msg.get("t")
+        if t == "peers":
+            raw_peers = msg.get("peers")
+            if isinstance(raw_peers, list):
+                self._endpoint_rosters[idx] = [
+                    p for p in raw_peers if _is_valid_peer_id(p) and p != self.peer_id
+                ][:MAX_ROSTER_PEERS]
+                await self._sync_roster()
+        elif t == "peer-joined":
+            p = msg.get("peer")
+            if _is_valid_peer_id(p) and p != self.peer_id:
+                cur = self._endpoint_rosters.setdefault(idx, [])
+                if p not in cur and len(cur) < MAX_ROSTER_PEERS:
+                    cur.append(p)
+                await self._sync_roster()
+        elif t == "peer-left":
+            p = msg.get("peer")
+            if isinstance(p, str):
+                cur = self._endpoint_rosters.get(idx, [])
+                self._endpoint_rosters[idx] = [x for x in cur if x != p]
+                await self._sync_roster()
+        elif t == "signal":
+            frm = msg.get("from")
+            if isinstance(frm, str) and "payload" in msg:
+                pl = msg["payload"]
+                pl_str = pl if isinstance(pl, str) else json.dumps(pl)
+                await self._feed({"type": "ws_signal", "from": frm, "payload": pl_str})
+
+    async def _rtc_loop(self) -> None:
+        try:
+            while not self._closed:
+                item = await self._rtc_queue.get()
+                if item is None or self._closed:
+                    break
+                await self._feed(item)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    def _enqueue_rtc(self, payload: dict[str, Any]) -> None:
+        if self._closed:
+            return
+        try:
+            self._rtc_queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            pass
+
+    def _schedule_feed(self, payload: dict[str, Any]) -> None:
+        if not self._closed:
+            self._loop.call_soon_threadsafe(self._enqueue_rtc, payload)
+
+    async def _feed(self, payload: dict[str, Any]) -> None:
+        deferred: list[Callable[[], None]] = []
+        dead: list[int] = []
+        async with self._feed_lock:
+            await self._feed_locked(payload, deferred, dead)
+        for idx in dead:
+            await self._handle_endpoint_closed(idx)
+        for fn in deferred:
+            try:
+                fn()
+            except Exception:
+                pass
+
+    async def _feed_locked(
+        self,
+        payload: dict[str, Any],
+        deferred: list[Callable[[], None]],
+        dead: list[int],
+    ) -> None:
+        if self._closed:
+            return
+        now_ms = int(time.time() * 1000)
+        cmds = json.loads(_wrap(self._engine.handle_input_json, now_ms, json.dumps(payload)))
+        await self._dispatch_cmds_locked(cmds, deferred, dead)
+
+    async def _dispatch_cmds_locked(
+        self,
+        cmds: list[dict[str, Any]],
+        deferred: list[Callable[[], None]],
+        dead: list[int],
+    ) -> None:
+        promote: list[str] = []
+        for cmd in cmds:
+            ct = cmd.get("type")
+            if ct == "send_ws_signal":
+                to = cmd["to"]
+                pv = cmd["payload"]
+                try:
+                    pv = json.loads(pv)
+                except Exception:
+                    pass
+                frame_str = json.dumps({"t": "signal", "to": to, "payload": pv})
+                for idx, ws in list(self._open_sockets.items()):
+                    try:
+                        await ws.send_text(frame_str)
+                    except Exception:
+                        if idx not in dead:
+                            dead.append(idx)
+            elif ct == "send_dc_text":
+                a = self._peers.get(cmd["to"])
+                if a is not None:
+                    txt = cmd["text"]
+                    deferred.append(lambda a=a, txt=txt: a.send_text(txt))
+            elif ct == "send_dc_binary":
+                a = self._peers.get(cmd["to"])
+                if a is not None:
+                    data = base64.b64decode(cmd["data_b64"])
+                    deferred.append(lambda a=a, data=data: a.send_binary(data))
+            elif ct == "create_peer_connection" and self._rtc_factory is not None:
+                remote = cmd["peer_id"]
+                cbs = RtcCallbacks(
+                    on_local_offer=lambda sdp, r=remote: self._schedule_feed(
+                        {"type": "local_offer", "peer_id": r, "sdp": sdp}
+                    ),
+                    on_local_answer=lambda sdp, r=remote: self._schedule_feed(
+                        {"type": "local_answer", "peer_id": r, "sdp": sdp}
+                    ),
+                    on_local_ice_candidate=lambda c, r=remote: self._schedule_feed(
+                        {
+                            "type": "local_ice_candidate",
+                            "peer_id": r,
+                            "candidate": c.candidate if c else None,
+                            "sdp_mid": c.sdp_mid if c else None,
+                            "sdp_mline_index": c.sdp_mline_index if c else None,
+                        }
+                    ),
+                    on_dc_open=lambda r=remote: self._schedule_feed(
+                        {"type": "dc_open", "peer_id": r}
+                    ),
+                    on_dc_closed=lambda r=remote: self._schedule_feed(
+                        {"type": "dc_closed", "peer_id": r}
+                    ),
+                    on_dc_text=lambda t, r=remote: self._schedule_feed(
+                        {"type": "dc_text", "from": r, "text": t}
+                    ),
+                    on_dc_binary=lambda d, r=remote: self._schedule_feed(
+                        {
+                            "type": "dc_binary",
+                            "from": r,
+                            "data_b64": base64.b64encode(d).decode("ascii"),
+                        }
+                    ),
+                )
+                self._peers[remote] = self._rtc_factory(
+                    remote,
+                    cmd["channel_label"],
+                    bool(cmd["relay_only"]),
+                    bool(cmd["ice_restart"]),
+                    cbs,
+                )
+            elif ct == "create_offer":
+                a = self._peers.get(cmd["peer_id"])
+                if a is not None:
+                    deferred.append(lambda a=a: a.create_offer())
+            elif ct == "create_answer":
+                a = self._peers.get(cmd["peer_id"])
+                if a is not None:
+                    sdp = cmd["remote_sdp"]
+                    deferred.append(lambda a=a, sdp=sdp: a.create_answer(sdp))
+            elif ct == "set_remote_answer":
+                a = self._peers.get(cmd["peer_id"])
+                if a is not None:
+                    sdp = cmd["remote_sdp"]
+                    deferred.append(lambda a=a, sdp=sdp: a.set_remote_answer(sdp))
+            elif ct == "add_ice_candidate":
+                a = self._peers.get(cmd["peer_id"])
+                if a is not None:
+                    cand = cmd.get("candidate")
+                    payload_c = (
+                        IceCandidatePayload(
+                            candidate=cand,
+                            sdp_mid=cmd.get("sdp_mid"),
+                            sdp_mline_index=cmd.get("sdp_mline_index"),
+                        )
+                        if cand is not None
+                        else None
+                    )
+                    deferred.append(lambda a=a, p=payload_c: a.add_ice_candidate(p))
+            elif ct == "close_peer_connection":
+                a = self._peers.pop(cmd["peer_id"], None)
+                if a is not None:
+                    deferred.append(lambda a=a: a.close())
+            elif ct == "emit_peer_verified":
+                id_obj = cmd.get("identity")
+                fp = Fingerprint(hex=id_obj["hex"], emoji=id_obj["emoji"]) if id_obj else None
+                del_obj = cmd.get("delegation")
+                del_info = PeerDelegationInfo.from_dict(del_obj) if isinstance(del_obj, dict) else None
+                if self._revocations is not None and fp is not None:
+                    try:
+                        _wrap(self._engine.export_revocations_into, self._revocations.raw)
+                    except Exception:
+                        pass
+                remote = cmd["peer_id"]
+                self._events.put_nowait(
+                    RoomEvent(type="peer_verified", peer_id=remote, identity=fp, delegation=del_info)
+                )
+                try:
+                    if self._allows_direct(remote, fp) is True:
+                        promote.append(remote)
+                except Exception:
+                    pass
+            elif ct == "emit_identity_revoked":
+                tomb = cmd.get("tombstone")
+                root_obj = cmd.get("root")
+                if self._revocations is not None:
+                    try:
+                        _wrap(self._engine.export_revocations_into, self._revocations.raw)
+                    except Exception:
+                        pass
+                if isinstance(root_obj, dict) and isinstance(tomb, dict):
+                    self._events.put_nowait(
+                        RoomEvent(
+                            type="identity_revoked",
+                            root=Fingerprint(hex=root_obj["hex"], emoji=root_obj["emoji"]),
+                            tombstone=tomb,
+                        )
+                    )
+            elif ct == "emit_self_delegation_invalid":
+                self._events.put_nowait(
+                    RoomEvent(
+                        type="self_delegation_invalid",
+                        reason=str(cmd.get("reason", "invalid")),
+                    )
+                )
+            elif ct == "emit_peer_left":
+                self._events.put_nowait(
+                    RoomEvent(type="peer_left", peer_id=cmd["peer_id"])
+                )
+            elif ct == "emit_message":
+                self._events.put_nowait(
+                    RoomEvent(type="message", peer_id=cmd["from"], payload=cmd["payload"])
+                )
+            elif ct == "emit_binary":
+                self._events.put_nowait(
+                    RoomEvent(
+                        type="binary",
+                        peer_id=cmd["from"],
+                        data=base64.b64decode(cmd["data_b64"]),
+                    )
+                )
+            elif ct == "emit_assembly_dropped":
+                self._events.put_nowait(
+                    RoomEvent(
+                        type="assembly_dropped",
+                        peer_id=cmd["from"],
+                        id=cmd["id"],
+                        reason=cmd["reason"],
+                    )
+                )
+            elif ct == "emit_direct_policy_changed":
+                self._events.put_nowait(
+                    RoomEvent(
+                        type="direct_policy_changed",
+                        peer_id=cmd["peer_id"],
+                        allow_direct=bool(cmd["allow_direct"]),
+                    )
+                )
+            elif ct == "emit_media_epoch_changed":
+                self._events.put_nowait(
+                    RoomEvent(
+                        type="media_epoch_changed",
+                        peer_id=cmd["peer_id"],
+                        epoch=cmd.get("epoch"),
+                        gen=int(cmd.get("gen", 0)),
+                        purge_prior=bool(cmd.get("purge_prior", False)),
+                    )
+                )
+            elif ct == "emit_media_signal":
+                self._events.put_nowait(
+                    RoomEvent(
+                        type="media_signal",
+                        peer_id=cmd["from"],
+                        payload=cmd.get("payload"),
+                    )
+                )
+        for target in promote:
+            await self._feed_locked(
+                {"type": "set_peer_direct_trust", "peer_id": target, "trusted": True},
+                deferred,
+                dead,
+            )
+
+    def self_delegation_usable(self) -> bool:
+        if self._closed:
+            return False
+        return bool(_wrap(self._engine.self_delegation_usable, int(time.time() * 1000)))
+
+    async def send_json(self, payload: Any) -> None:
+        if not self.self_delegation_usable():
+            await self._feed({"type": "send_json", "payload": payload})
+            raise Ap2pError("local delegated identity expired or revoked")
+        await self._feed({"type": "send_json", "payload": payload})
+
+    async def send_binary(self, data: bytes) -> None:
+        if not self.self_delegation_usable():
+            await self._feed(
+                {"type": "send_binary", "data_b64": base64.b64encode(data).decode("ascii")}
+            )
+            raise Ap2pError("local delegated identity expired or revoked")
+        await self._feed(
+            {"type": "send_binary", "data_b64": base64.b64encode(data).decode("ascii")}
+        )
+
+    async def set_peer_direct_trust(self, peer_id: str, trusted: bool) -> None:
+        await self._feed(
+            {"type": "set_peer_direct_trust", "peer_id": peer_id, "trusted": trusted}
+        )
+
+    async def send_revocation(self, tombstone: dict[str, Any]) -> None:
+        await self._feed({"type": "send_revocation", "tombstone": tombstone})
+
+    async def ingest_revocation(self, tombstone: dict[str, Any]) -> None:
+        await self._feed({"type": "ingest_revocation", "tombstone": tombstone})
+
+    async def pin_root(self, root_fp_hex: str) -> None:
+        if self._closed:
+            raise Ap2pError("room closed")
+        _wrap(self._engine.pin_root, root_fp_hex)
+        if self._revocations is not None:
+            try:
+                self._revocations.pin_root(root_fp_hex)
+            except Exception:
+                pass
+
+    def peer_delegation(self, peer_id: str) -> Optional[PeerDelegationInfo]:
+        raw = _wrap(self._engine.peer_delegation_json, peer_id)
+        return PeerDelegationInfo.from_dict(json.loads(raw)) if raw is not None else None
+
+    def revocations_json(self) -> str:
+        if self._closed:
+            if self._cached_revocations_json is not None:
+                return self._cached_revocations_json
+            raise Ap2pError("room closed")
+        return _wrap(self._engine.revocations_json)
+
+    def verified_peers(self) -> list[str]:
+        return json.loads(_wrap(self._engine.verified_peers_json))
+
+    def peer_allow_direct(self, peer_id: str) -> bool:
+        return bool(_wrap(self._engine.peer_allow_direct, peer_id))
+
+    async def enable_media(self, enabled: bool = True) -> None:
+        if self._closed:
+            raise Ap2pError("room closed")
+        await self._feed({"type": "enable_media", "enabled": bool(enabled)})
+
+    async def send_media_signal(self, to: str, payload: Any) -> None:
+        if self._closed:
+            raise Ap2pError("room closed")
+        await self._feed({"type": "send_media_signal", "to": to, "payload": payload})
+
+    def media_enabled(self) -> bool:
+        if self._closed:
+            return False
+        return bool(_wrap(self._engine.media_enabled))
+
+    async def rotate_media_epoch(self) -> None:
+        if self._closed:
+            raise Ap2pError("room closed")
+        deferred: list[Callable[[], None]] = []
+        dead: list[int] = []
+        async with self._lock:
+            cmds_json = _wrap(self._engine.rotate_media_epoch_json, int(time.time() * 1000))
+            await self._dispatch_cmds_locked(json.loads(cmds_json), deferred, dead)
+        for fn in deferred:
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def outbound_media_key(self) -> MediaEpochKey:
+        if self._closed:
+            raise Ap2pError("room closed")
+        return MediaEpochKey(_wrap(self._engine.outbound_media_key, int(time.time() * 1000)))
+
+    def inbound_media_key(self, peer_id: str) -> Optional[MediaEpochKey]:
+        if self._closed:
+            return None
+        raw = _wrap(self._engine.inbound_media_key, peer_id, int(time.time() * 1000))
+        return MediaEpochKey(raw) if raw is not None else None
+
+    def peer_media_rtc_policy(self, peer_id: str) -> MediaRtcPolicy:
+        if self._closed:
+            return MediaRtcPolicy(allowed=False, relay_only=True)
+        p = _wrap(self._engine.peer_media_rtc_policy, peer_id, int(time.time() * 1000))
+        return MediaRtcPolicy(allowed=bool(p.allowed), relay_only=bool(p.relay_only))
+
+    def peer_safety_number(self, peer_id: str) -> Optional[list[str]]:
+        if self._closed:
+            return None
+        res = _wrap(self._engine.peer_safety_number, peer_id, int(time.time() * 1000))
+        return list(res) if res is not None else None
+
+    def media_safety_number(self) -> Optional[list[str]]:
+        if self._closed:
+            return None
+        res = _wrap(self._engine.media_safety_number, int(time.time() * 1000))
+        return list(res) if res is not None else None
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._rtc_queue.put_nowait(None)
+        except asyncio.QueueFull:
+            pass
+        for t in self._dial_tasks:
+            t.cancel()
+        for t in self._tasks:
+            t.cancel()
+        try:
+            for a in list(self._peers.values()):
+                try:
+                    a.close()
+                except Exception:
+                    pass
+            self._peers.clear()
+            for ws in list(self._open_sockets.values()):
+                try:
+                    await asyncio.wait_for(ws.send_text('{"t":"leave"}'), timeout=2.0)
+                except Exception:
+                    pass
+        finally:
+            for ws in list(self._open_sockets.values()):
+                try:
+                    await asyncio.wait_for(ws.close(), timeout=2.0)
+                except Exception:
+                    pass
+            self._open_sockets.clear()
+            self._endpoint_rosters.clear()
+            try:
+                self._cached_revocations_json = _wrap(self._engine.revocations_json)
+            except Exception:
+                pass
+            self._engine.dispose()
+            self._events.put_nowait(None)
+
+    def __repr__(self) -> str:
+        return "<redacted>"
+
+    __str__ = __repr__
+
+
+class LoopbackRtcRegistry:
+    """Deterministic in-memory RTC factory for testing trusted_direct isolation."""
+
+    def __init__(self) -> None:
+        self.recorded: dict[tuple[str, str], bool] = {}
+
+    def factory_for(self, owner: str) -> RtcFactory:
+        def _create(
+            remote: str,
+            _label: str,
+            relay_only: bool,
+            _restart: bool,
+            _cbs: RtcCallbacks,
+        ) -> RtcPeerAdapter:
+            self.recorded[(owner, remote)] = relay_only
+            return _DummyAdapter()
+
+        return _create
+
+
+class _DummyAdapter:
+    def create_offer(self) -> None: ...
+    def create_answer(self, remote_sdp: str) -> None: ...
+    def set_remote_answer(self, remote_sdp: str) -> None: ...
+    def add_ice_candidate(self, candidate: Optional[IceCandidatePayload]) -> None: ...
+    def send_text(self, text: str) -> None: ...
+    def send_binary(self, data: bytes) -> None: ...
+    def close(self) -> None: ...

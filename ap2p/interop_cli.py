@@ -225,6 +225,10 @@ class TcpDcAdapter:
             self._closed = True
             if self._sock:
                 try:
+                    self._sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                try:
                     self._sock.close()
                 except OSError:
                     pass
@@ -331,6 +335,15 @@ async def _main() -> None:
                 "dc_binary_frames": stats.binary_frames,
             }
             out_file.write_text(json.dumps(report, indent=2), encoding="utf-8")
+            try:
+                async def _wait_peer_left() -> None:
+                    async for wev in room:
+                        if wev.type in ("peer_left", "ws_closed"):
+                            break
+
+                await asyncio.wait_for(_wait_peer_left(), timeout=0.5)
+            except asyncio.TimeoutError:
+                pass
         else:
             peer_fp = None
             got_msg = False
@@ -411,6 +424,15 @@ async def _main() -> None:
                 "dc_binary_frames": stats.binary_frames,
             }
             out_file.write_text(json.dumps(report, indent=2), encoding="utf-8")
+            try:
+                async def _wait_peer_left() -> None:
+                    async for wev in room:
+                        if wev.type in ("peer_left", "ws_closed"):
+                            break
+
+                await asyncio.wait_for(_wait_peer_left(), timeout=0.5)
+            except asyncio.TimeoutError:
+                pass
 
     try:
         await asyncio.wait_for(_run_role(), timeout=25.0)

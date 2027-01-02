@@ -506,6 +506,21 @@ class AsyncWebSocket:
             else:
                 raise RuntimeError(f"unsupported WebSocket opcode: {opcode}")
 
+    def abort(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._writer.close()
+        except Exception:
+            pass
+        tr = getattr(self._writer, "transport", None)
+        if tr is not None:
+            try:
+                tr.abort()
+            except Exception:
+                pass
+
     async def close(self) -> None:
         if self._closed:
             return

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 import json
 import re
 import time
@@ -31,8 +32,10 @@ from .transport import AsyncWebSocket, ProxyConfig
 
 MAX_ROSTER_PEERS = 4096
 MAX_DATA_EVENTS = 512
+MAX_STATE_EVENTS = 4096
 MAX_RTC_QUEUE = 512
 MULTI_CONNECT_SETTLE_S = 0.25
+PING_INTERVAL_S = 20.0
 _PEER_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _FATAL_RELAY_ERROR_CODES = frozenset({
     "room-full", "too-many-rooms", "origin-not-allowed",
@@ -201,6 +204,8 @@ class RoomOptions:
     )
     auto_reconnect: bool = True
     max_reconnect_delay_s: float = 30.0
+    ping_timeout_s: float = 12.0
+    wake_probe_timeout_s: float = 3.5
 
     def resolve_endpoints(self) -> list[RoomEndpoint]:
         if self.endpoints:
@@ -237,15 +242,31 @@ class RoomOptions:
 
 
 class _BoundedEventQueue:
-    """Bounded queue for data events that never drops critical state events."""
+    """Single FIFO queue preserving arrival order across state and data events."""
 
-    def __init__(self, max_data: int = MAX_DATA_EVENTS) -> None:
+    def __init__(self, max_data: int = MAX_DATA_EVENTS, max_state: int = MAX_STATE_EVENTS) -> None:
         self._max_data = max_data
-        self._state: list[RoomEvent] = []
-        self._data: list[RoomEvent] = []
+        self._max_state = max_state
+        self._queue: deque[RoomEvent] = deque()
+        self._data_count = 0
+        self._state_count = 0
         self._dropped = 0
         self._finished = False
         self._waiter = asyncio.Event()
+
+    @staticmethod
+    def _is_data(ev: RoomEvent) -> bool:
+        return ev.type in ("message", "binary", "assembly_dropped", "identity_revoked")
+
+    def _pop_front(self) -> Optional[RoomEvent]:
+        if not self._queue:
+            return None
+        ev = self._queue.popleft()
+        if self._is_data(ev):
+            self._data_count -= 1
+        elif ev.type != "events_dropped":
+            self._state_count -= 1
+        return ev
 
     def put_nowait(self, ev: Optional[RoomEvent]) -> None:
         if ev is None:
@@ -254,25 +275,45 @@ class _BoundedEventQueue:
             return
         if self._finished:
             return
-        if ev.type in ("message", "binary", "assembly_dropped", "identity_revoked"):
-            if len(self._data) >= self._max_data:
+        if self._is_data(ev):
+            if self._data_count >= self._max_data:
                 self._dropped += 1
             else:
-                self._data.append(ev)
+                if self._dropped > 0:
+                    self._queue.append(RoomEvent(type="events_dropped", count=self._dropped))
+                    self._dropped = 0
+                self._queue.append(ev)
+                self._data_count += 1
         else:
-            self._state.append(ev)
+            if self._dropped > 0:
+                self._queue.append(RoomEvent(type="events_dropped", count=self._dropped))
+                self._dropped = 0
+            head_evicted = 0
+            while (
+                self._state_count >= self._max_state
+                or len(self._queue) >= self._max_data + self._max_state
+            ) and self._queue:
+                old = self._pop_front()
+                if old is not None:
+                    head_evicted += old.count or 1 if old.type == "events_dropped" else 1
+            if head_evicted > 0:
+                if self._queue and self._queue[0].type == "events_dropped":
+                    self._queue[0] = RoomEvent(type="events_dropped", count=(self._queue[0].count or 0) + head_evicted)
+                else:
+                    self._queue.appendleft(RoomEvent(type="events_dropped", count=head_evicted))
+            self._queue.append(ev)
+            self._state_count += 1
         self._waiter.set()
 
     async def get(self) -> Optional[RoomEvent]:
         while True:
-            if self._state:
-                return self._state.pop(0)
+            ev = self._pop_front()
+            if ev is not None:
+                return ev
             if self._dropped > 0:
                 c = self._dropped
                 self._dropped = 0
                 return RoomEvent(type="events_dropped", count=c)
-            if self._data:
-                return self._data.pop(0)
             if self._finished:
                 return None
             self._waiter.clear()
@@ -294,6 +335,9 @@ class Room:
         self._cached_revocations_json: Optional[str] = None
         self._open_sockets: dict[int, AsyncWebSocket] = {}
         self._socket_opened_at: dict[int, float] = {}
+        self._ping_deadlines: dict[int, float] = {}
+        self._wake_probe_active: set[int] = set()
+        self._probe_tasks: dict[int, asyncio.Task[None]] = {}
         self._connecting_eps: set[int] = set()
         self._connect_gens: dict[int, int] = {}
         self._next_connect_gen = 1
@@ -308,6 +352,8 @@ class Room:
         self._resolved_endpoints: list[RoomEndpoint] = []
         self._auto_reconnect = options.auto_reconnect
         self._max_reconnect_delay_s = max(0.25, float(options.max_reconnect_delay_s))
+        self._ping_timeout_s = max(0.2, float(options.ping_timeout_s))
+        self._wake_probe_timeout_s = max(0.1, float(options.wake_probe_timeout_s))
         self._endpoint_rosters: dict[int, list[str]] = {}
         self._pending_initial = total_endpoints
         self._rtc_factory = options.rtc_factory
@@ -644,6 +690,48 @@ class Room:
             self._connecting_tasks.pop(idx, None)
             if not self._closed and self._auto_reconnect and idx not in self._fatal_eps and idx not in self._open_sockets:
                 self._schedule_reconnect(idx)
+            elif not self._closed and not self._open_sockets and self._pending_initial == 0 and not self._reconnect_tasks and not self._connecting_eps:
+                self._emit_ws_closed_once("ws_closed" if not self._fatal_eps else "relay_rejected")
+
+    def _clear_ping_state(self, idx: int) -> None:
+        self._ping_deadlines.pop(idx, None)
+        self._wake_probe_active.discard(idx)
+        pt = self._probe_tasks.pop(idx, None)
+        if pt is not None and pt is not asyncio.current_task():
+            pt.cancel()
+
+    def _arm_ping_deadline(self, idx: int, ws: AsyncWebSocket, *, is_wake_probe: bool) -> None:
+        now = time.monotonic()
+        timeout_s = self._wake_probe_timeout_s if is_wake_probe else self._ping_timeout_s
+        new_deadline = now + timeout_s
+        if is_wake_probe:
+            self._wake_probe_active.add(idx)
+        existing = self._ping_deadlines.get(idx)
+        if existing is not None and existing <= new_deadline:
+            return
+        self._ping_deadlines[idx] = new_deadline
+        old = self._probe_tasks.pop(idx, None)
+        if old is not None and old is not asyncio.current_task():
+            old.cancel()
+
+        async def _watchdog() -> None:
+            try:
+                await asyncio.sleep(timeout_s)
+            except asyncio.CancelledError:
+                return
+            if self._probe_tasks.get(idx) is not asyncio.current_task():
+                return
+            self._probe_tasks.pop(idx, None)
+            await self._handle_ping_timeout(idx, ws)
+
+        self._probe_tasks[idx] = asyncio.create_task(_watchdog())
+
+    async def _handle_ping_timeout(self, idx: int, ws: AsyncWebSocket) -> None:
+        if self._closed or self._open_sockets.get(idx) is not ws or idx not in self._ping_deadlines:
+            return
+        was_wake = idx in self._wake_probe_active
+        self._clear_ping_state(idx)
+        await self._handle_endpoint_closed(idx, ws, abort=True, immediate_reconnect=was_wake)
 
     async def wake(self) -> None:
         if self._closed:
@@ -652,15 +740,13 @@ class Room:
         self._fatal_eps.clear()
         had_fatal_roster = False
         for idx in was_fatal:
+            self._clear_ping_state(idx)
             old_ws = self._open_sockets.pop(idx, None)
             self._socket_opened_at.pop(idx, None)
             if self._endpoint_rosters.pop(idx, None) is not None:
                 had_fatal_roster = True
             if old_ws is not None:
-                try:
-                    await old_ws.close()
-                except Exception:
-                    pass
+                old_ws.abort()
         if had_fatal_roster:
             await self._sync_roster()
         now = time.monotonic()
@@ -671,10 +757,11 @@ class Room:
                 self._reconnect_attempts[idx] = 0
             try:
                 await ws.send_text('{"t":"ping"}')
+                self._arm_ping_deadline(idx, ws, is_wake_probe=True)
             except Exception:
                 dead.append((idx, ws))
         for idx, ws in dead:
-            await self._handle_endpoint_closed(idx, ws)
+            await self._handle_endpoint_closed(idx, ws, abort=True, immediate_reconnect=True)
         for idx in range(len(self._resolved_endpoints)):
             if idx not in self._open_sockets:
                 t = self._reconnect_tasks.pop(idx, None)
@@ -727,21 +814,47 @@ class Room:
             except Exception:
                 pass
 
-    async def _handle_endpoint_closed(self, idx: int, ws_ref: Optional[AsyncWebSocket] = None) -> None:
+    async def _handle_endpoint_closed(
+        self,
+        idx: int,
+        ws_ref: Optional[AsyncWebSocket] = None,
+        *,
+        abort: bool = False,
+        immediate_reconnect: bool = False,
+    ) -> None:
         if self._closed:
             return
         if ws_ref is not None and self._open_sockets.get(idx) is not ws_ref:
             return
+        self._clear_ping_state(idx)
         ws = self._open_sockets.pop(idx, None)
         self._socket_opened_at.pop(idx, None)
         if ws is not None:
-            try:
-                await ws.close()
-            except Exception:
-                pass
+            if abort:
+                ws.abort()
+            else:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
         if self._endpoint_rosters.pop(idx, None) is not None:
             await self._sync_roster()
-        if self._auto_reconnect and idx not in self._fatal_eps:
+        if immediate_reconnect and idx not in self._fatal_eps and 0 <= idx < len(self._resolved_endpoints):
+            t = self._reconnect_tasks.pop(idx, None)
+            if t is not None:
+                t.cancel()
+            ct = self._connecting_tasks.pop(idx, None)
+            self._alloc_connect_gen(idx)
+            self._connecting_eps.discard(idx)
+            if ct is not None:
+                ct.cancel()
+            self._reconnect_attempts[idx] = 0
+            if not self._open_sockets:
+                self._events.put_nowait(
+                    RoomEvent(type="connection_status", status=RoomConnectionStatus(state="reconnecting", attempt=1))
+                )
+            self._tasks.append(asyncio.create_task(self._attempt_reconnect(idx)))
+        elif self._auto_reconnect and idx not in self._fatal_eps:
             self._schedule_reconnect(idx)
         elif not self._open_sockets and self._pending_initial == 0 and not self._reconnect_tasks and not self._connecting_eps:
             self._emit_ws_closed_once("ws_closed" if not self._fatal_eps else "relay_rejected")
@@ -791,7 +904,8 @@ class Room:
                         pass
                 await self._feed({"type": "timer_tick"})
                 now = time.monotonic()
-                if now - last_ping >= 20.0:
+                ping_interval = min(PING_INTERVAL_S, self._ping_timeout_s * 2.0)
+                if now - last_ping >= ping_interval:
                     last_ping = now
                     dead_pings: list[tuple[int, AsyncWebSocket]] = []
                     for idx, ws in list(self._open_sockets.items()):
@@ -800,10 +914,11 @@ class Room:
                             self._reconnect_attempts[idx] = 0
                         try:
                             await ws.send_text('{"t":"ping"}')
+                            self._arm_ping_deadline(idx, ws, is_wake_probe=False)
                         except Exception:
                             dead_pings.append((idx, ws))
                     for idx, ws in dead_pings:
-                        await self._handle_endpoint_closed(idx, ws)
+                        await self._handle_endpoint_closed(idx, ws, abort=True)
         except asyncio.CancelledError:
             pass
 
@@ -818,7 +933,13 @@ class Room:
             return
         if not isinstance(msg, dict):
             return
-        t = msg.get("t")
+        t = msg.get("t") or msg.get("type")
+        is_rate_limited_err = t == "error" and msg.get("code") in ("rate-limited", "app-rate-limited")
+        if idx not in self._wake_probe_active or t == "pong" or is_rate_limited_err:
+            self._clear_ping_state(idx)
+        if t == "pong":
+            self._reconnect_attempts[idx] = 0
+            return
         if t == "error":
             code = str(msg.get("code") or "unknown")
             emsg = msg.get("message") if isinstance(msg.get("message"), str) else None
@@ -957,13 +1078,13 @@ class Room:
                 pc_gen = self._peer_pc_gens.get(remote, 0) + 1
                 self._peer_pc_gens[remote] = pc_gen
                 cbs = RtcCallbacks(
-                    on_local_offer=lambda sdp, r=remote, g=pc_gen: self._peer_pc_gens.get(r) == g and self._schedule_feed(
+                    on_local_offer=lambda sdp, r=remote, g=pc_gen: self._schedule_feed(
                         {"type": "local_offer", "peer_id": r, "sdp": sdp, "pc_gen": g}
                     ),
-                    on_local_answer=lambda sdp, r=remote, g=pc_gen: self._peer_pc_gens.get(r) == g and self._schedule_feed(
+                    on_local_answer=lambda sdp, r=remote, g=pc_gen: self._schedule_feed(
                         {"type": "local_answer", "peer_id": r, "sdp": sdp, "pc_gen": g}
                     ),
-                    on_local_ice_candidate=lambda c, r=remote, g=pc_gen: self._peer_pc_gens.get(r) == g and self._schedule_feed(
+                    on_local_ice_candidate=lambda c, r=remote, g=pc_gen: self._schedule_feed(
                         {
                             "type": "local_ice_candidate",
                             "peer_id": r,
@@ -973,16 +1094,16 @@ class Room:
                             "pc_gen": g,
                         }
                     ),
-                    on_dc_open=lambda r=remote, g=pc_gen: self._peer_pc_gens.get(r) == g and self._schedule_feed(
+                    on_dc_open=lambda r=remote, g=pc_gen: self._schedule_feed(
                         {"type": "dc_open", "peer_id": r, "pc_gen": g}
                     ),
-                    on_dc_closed=lambda r=remote, g=pc_gen: self._peer_pc_gens.get(r) == g and self._schedule_feed(
+                    on_dc_closed=lambda r=remote, g=pc_gen: self._schedule_feed(
                         {"type": "dc_closed", "peer_id": r, "pc_gen": g}
                     ),
-                    on_dc_text=lambda t, r=remote, g=pc_gen: self._peer_pc_gens.get(r) == g and self._schedule_feed(
+                    on_dc_text=lambda t, r=remote, g=pc_gen: self._schedule_feed(
                         {"type": "dc_text", "from": r, "text": t, "pc_gen": g}
                     ),
-                    on_dc_binary=lambda d, r=remote, g=pc_gen: self._peer_pc_gens.get(r) == g and self._schedule_feed(
+                    on_dc_binary=lambda d, r=remote, g=pc_gen: self._schedule_feed(
                         {
                             "type": "dc_binary",
                             "from": r,
@@ -1350,9 +1471,21 @@ class Room:
         return list(res) if res is not None else None
 
     async def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        async with self._feed_lock:
+            if self._closed:
+                return
+            self._closed = True
+            peers = list(self._peers.values())
+            self._peers.clear()
+            sockets = list(self._open_sockets.values())
+            self._open_sockets.clear()
+            self._endpoint_rosters.clear()
+            self._peer_pc_gens.clear()
+            try:
+                self._cached_revocations_json = _wrap(self._engine.revocations_json)
+            except Exception:
+                pass
+            self._engine.dispose()
         try:
             self._rtc_queue.put_nowait(None)
         except asyncio.QueueFull:
@@ -1365,35 +1498,31 @@ class Room:
         for t in list(self._connecting_tasks.values()):
             t.cancel()
         self._connecting_tasks.clear()
+        for t in list(self._probe_tasks.values()):
+            t.cancel()
+        self._probe_tasks.clear()
+        self._ping_deadlines.clear()
+        self._wake_probe_active.clear()
         self._connecting_eps.clear()
-        self._peer_pc_gens.clear()
         for t in self._tasks:
             t.cancel()
         try:
-            for a in list(self._peers.values()):
+            for a in peers:
                 try:
                     a.close()
                 except Exception:
                     pass
-            self._peers.clear()
-            for ws in list(self._open_sockets.values()):
+            for ws in sockets:
                 try:
                     await asyncio.wait_for(ws.send_text('{"t":"leave"}'), timeout=2.0)
                 except Exception:
                     pass
         finally:
-            for ws in list(self._open_sockets.values()):
+            for ws in sockets:
                 try:
                     await asyncio.wait_for(ws.close(), timeout=2.0)
                 except Exception:
                     pass
-            self._open_sockets.clear()
-            self._endpoint_rosters.clear()
-            try:
-                self._cached_revocations_json = _wrap(self._engine.revocations_json)
-            except Exception:
-                pass
-            self._engine.dispose()
             self._events.put_nowait(None)
 
     def __repr__(self) -> str:

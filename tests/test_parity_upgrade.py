@@ -738,6 +738,180 @@ class TestParityUpgrade(unittest.IsolatedAsyncioTestCase):
             cfg.dispose()
             await relay.stop()
 
+    async def test_silent_relay_wake_probe_fifo_events_and_dskey_rotation(self) -> None:
+        relay = _TestRelay()
+        await relay.start()
+        target_port = int(relay.url.rsplit(":", 1)[1].split("/", 1)[0])
+        blackhole = {"on": False}
+        fwd_writers: list[asyncio.StreamWriter] = []
+        open_rooms: list[Room] = []
+        open_secrets: list[RoomSecret] = []
+
+        async def _pipe(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            try:
+                while True:
+                    d = await r.read(4096)
+                    if not d:
+                        break
+                    if blackhole["on"]:
+                        continue
+                    w.write(d)
+                    await w.drain()
+            except Exception:
+                pass
+
+        async def _handle(cr: asyncio.StreamReader, cw: asyncio.StreamWriter) -> None:
+            ur, uw = await asyncio.open_connection("127.0.0.1", target_port)
+            fwd_writers.extend([cw, uw])
+            t1 = asyncio.create_task(_pipe(cr, uw))
+            t2 = asyncio.create_task(_pipe(ur, cw))
+            await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
+            t1.cancel(); t2.cancel()
+            cw.close(); uw.close()
+
+        fwd = await asyncio.start_server(_handle, "127.0.0.1", 0)
+        fwd_port = fwd.sockets[0].getsockname()[1]
+        cfg = NamespaceConfig("org.example.py-v014/v1")
+        try:
+            # 1) Silent blackholed relay detected quickly by wake() probe.
+            sec = RoomSecret.generate()
+            open_secrets.append(sec)
+            r_a = await Room.connect(RoomOptions(
+                config=cfg, secret=sec, ws_url=f"ws://127.0.0.1:{fwd_port}/ws",
+                ip_privacy="ws_only", ping_timeout_s=0.5, wake_probe_timeout_s=0.25,
+            ))
+            open_rooms.append(r_a)
+            r_b = await Room.connect(RoomOptions(config=cfg, secret=sec, ws_url=relay.url, ip_privacy="ws_only"))
+            open_rooms.append(r_b)
+            await _wait_for_event(r_a, lambda e: e.type == "peer_verified" and e.peer_id == r_b.peer_id)
+            # 1a) Passive ping timeout WITHOUT wake() (ping_timeout_s=0.5 => ping_interval=1.0).
+            blackhole["on"] = True
+            await _wait_for_event(r_a, lambda e: e.type == "connection_status" and e.status is not None and e.status.state == "reconnecting", timeout=3.5)
+            blackhole["on"] = False
+            await _wait_for_event(r_a, lambda e: e.type == "connection_status" and e.status is not None and e.status.state == "joined", timeout=4.0)
+            await _wait_for_event(r_a, lambda e: e.type == "peer_verified" and e.peer_id == r_b.peer_id, timeout=4.0)
+            # 1b) Active wake() probe detects silent blackhole quickly.
+            blackhole["on"] = True
+            t0 = time.monotonic()
+            await r_a.wake()
+            await _wait_for_event(r_a, lambda e: e.type == "connection_status" and e.status is not None and e.status.state == "reconnecting", timeout=2.5)
+            self.assertLess(time.monotonic() - t0, 2.0)
+            blackhole["on"] = False
+            await _wait_for_event(r_a, lambda e: e.type == "connection_status" and e.status is not None and e.status.state == "joined", timeout=4.0)
+            await _wait_for_event(r_a, lambda e: e.type == "peer_verified" and e.peer_id == r_b.peer_id, timeout=4.0)
+            await r_a.send_json_to(r_b.peer_id, {"after": "wake"})
+            await _wait_for_event(r_b, lambda e: e.type == "message" and isinstance(e.payload, dict) and e.payload.get("after") == "wake", timeout=4.0)
+            await r_a.close(); await r_b.close(); sec.dispose()
+            open_rooms.clear(); open_secrets.clear()
+
+            # 2) Slow consumer FIFO causal ordering across disconnect + reconnect with same peer_id.
+            sec2 = RoomSecret.generate()
+            open_secrets.append(sec2)
+            fixed_b = "000000000000000000000000000000b9"
+            r_a2 = await Room.connect(RoomOptions(config=cfg, secret=sec2, ws_url=relay.url, ip_privacy="ws_only"))
+            open_rooms.append(r_a2)
+            r_b_reconn = await Room.connect(RoomOptions(config=cfg, secret=sec2, ws_url=f"ws://127.0.0.1:{fwd_port}/ws", peer_id=fixed_b, ip_privacy="ws_only"))
+            open_rooms.append(r_b_reconn)
+            await _wait_for_event(r_b_reconn, lambda e: e.type == "peer_verified" and e.peer_id == r_a2.peer_id, timeout=4.0)
+            await asyncio.sleep(0.05)
+            await r_b_reconn.send_json({"seq": 1})
+            await r_b_reconn.send_json({"seq": 2})
+            await asyncio.sleep(0.15)
+            for w in list(fwd_writers):
+                try: w.close()
+                except Exception: pass
+            fwd_writers.clear()
+            await asyncio.sleep(0.1)
+            await r_b_reconn.wake()
+            await _wait_for_event(r_b_reconn, lambda e: e.type == "peer_verified" and e.peer_id == r_a2.peer_id, timeout=4.0)
+            await asyncio.sleep(0.05)
+            await r_b_reconn.send_json({"seq": 3})
+            await asyncio.sleep(0.2)
+            order: list[str] = []
+            while True:
+                try:
+                    ev = await asyncio.wait_for(r_a2.next_event(), timeout=0.1)
+                except asyncio.TimeoutError:
+                    break
+                if ev is None:
+                    break
+                if ev.type == "peer_verified" and ev.peer_id == fixed_b:
+                    order.append("V")
+                elif ev.type == "peer_left" and ev.peer_id == fixed_b:
+                    order.append("L")
+                elif ev.type == "message" and isinstance(ev.payload, dict):
+                    order.append(f"M{ev.payload['seq']}")
+            self.assertEqual(order, ["V", "M1", "M2", "L", "V", "M3"])
+            await r_a2.close(); await r_b_reconn.close(); sec2.dispose()
+            open_rooms.clear(); open_secrets.clear()
+
+            # 3) dskey rotation over DataChannel with skey_rotate_frames = 2 delivers 8/8 binary frames.
+            offer_sdp = "v=0\r\no=- 1 1 IN IP4 198.51.100.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:aaaa\r\na=ice-pwd:aaaaaaaaaaaaaaaaaaaaaa\r\na=fingerprint:sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\na=setup:actpass\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.1\r\na=candidate:1 1 udp 2122260223 198.51.100.1 54321 typ host\r\n"
+            ans_sdp = "v=0\r\no=- 2 1 IN IP4 198.51.100.2\r\ns=-\r\nt=0 0\r\na=ice-ufrag:bbbb\r\na=ice-pwd:bbbbbbbbbbbbbbbbbbbbbb\r\na=fingerprint:sha-256 20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F:30:31:32:33:34:35:36:37:38:39:3A:3B:3C:3D:3E:3F\r\na=setup:active\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.2\r\na=candidate:1 1 udp 2122260223 198.51.100.2 54322 typ host\r\n"
+            sec3 = RoomSecret.generate()
+            open_secrets.append(sec3)
+            id_a, id_b = "000000000000000000000000000000a9", "000000000000000000000000000000b9"
+            hub: dict[str, list] = {}
+
+            class _DataAdapter:
+                def __init__(self, owner: str, remote: str, cb) -> None:
+                    self.owner, self.remote, self.cb = owner, remote, cb
+                    self.entry: list = [cb, None]
+                    hub[f"{owner}->{remote}"] = self.entry
+
+                def create_offer(self) -> None:
+                    self.cb.on_local_offer(offer_sdp)
+
+                def create_answer(self, _sdp: str) -> None:
+                    peer = hub.get(f"{self.remote}->{self.owner}")
+                    if peer:
+                        self.entry[1] = peer
+                        peer[1] = self.entry
+                    self.cb.on_local_answer(ans_sdp)
+                    loop = asyncio.get_running_loop()
+                    loop.call_later(0.02, self.cb.on_dc_open)
+                    if peer:
+                        loop.call_later(0.02, peer[0].on_dc_open)
+
+                def set_remote_answer(self, _sdp: str) -> None: pass
+                def add_ice_candidate(self, _c) -> None: pass
+                def send_text(self, t: str) -> None:
+                    if self.entry[1]: self.entry[1][0].on_dc_text(t)
+                def send_binary(self, d: bytes) -> None:
+                    if self.entry[1]: self.entry[1][0].on_dc_binary(d)
+                def close(self) -> None: pass
+
+            mk = lambda o: (lambda r, _l, _ro, _ir, cb: _DataAdapter(o, r, cb))
+            r_a3 = await Room.connect(RoomOptions(config=cfg, secret=sec3, ws_url=relay.url, peer_id=id_a, ip_privacy="trusted_direct", limits_json='{"skey_rotate_frames":2}', rtc_factory=mk(id_a), allows_direct=lambda _p, _f: True))
+            open_rooms.append(r_a3)
+            r_b3 = await Room.connect(RoomOptions(config=cfg, secret=sec3, ws_url=relay.url, peer_id=id_b, ip_privacy="trusted_direct", limits_json='{"skey_rotate_frames":2}', rtc_factory=mk(id_b), allows_direct=lambda _p, _f: True))
+            open_rooms.append(r_b3)
+            await _wait_for_event(r_a3, lambda e: e.type == "peer_transport_changed" and e.transport == "direct_rtc")
+            await _wait_for_event(r_b3, lambda e: e.type == "peer_transport_changed" and e.transport == "direct_rtc")
+            for i in range(8):
+                await r_a3.send_binary_to(id_b, bytes([i]) * 10)
+            got: list[int] = []
+            while len(got) < 8:
+                ev = await _wait_for_event(r_b3, lambda e: e.type == "binary", timeout=3.0)
+                assert ev.data is not None
+                got.append(ev.data[0])
+            self.assertEqual(got, list(range(8)))
+            await r_a3.close(); await r_b3.close(); sec3.dispose()
+            open_rooms.clear(); open_secrets.clear()
+        finally:
+            for rm in open_rooms:
+                try: await rm.close()
+                except Exception: pass
+            for sc in open_secrets:
+                try: sc.dispose()
+                except Exception: pass
+            for w in fwd_writers:
+                try: w.close()
+                except Exception: pass
+            fwd.close()
+            cfg.dispose()
+            await relay.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

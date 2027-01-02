@@ -1032,6 +1032,7 @@ class Room:
                 a = self._peers.pop(remote, None)
                 if a is not None:
                     deferred.append(lambda a=a: a.close())
+                self._refresh_peer_transport(remote)
             elif ct == "emit_peer_verified":
                 id_obj = cmd.get("identity")
                 fp = Fingerprint(hex=id_obj["hex"], emoji=id_obj["emoji"]) if id_obj else None

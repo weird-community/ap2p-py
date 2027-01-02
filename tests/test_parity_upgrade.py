@@ -646,6 +646,98 @@ class TestParityUpgrade(unittest.IsolatedAsyncioTestCase):
             srv.shutdown()
             srv.server_close()
 
+    async def test_direct_trust_withdraw_and_regrant_emits_transport_events_both_roles(self) -> None:
+        from ap2p.room import RtcPeerAdapter
+        offer_sdp = "v=0\r\no=- 1 1 IN IP4 198.51.100.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:aaaa\r\na=ice-pwd:aaaaaaaaaaaaaaaaaaaaaa\r\na=fingerprint:sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\na=setup:actpass\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.1\r\na=candidate:1 1 udp 2122260223 198.51.100.1 54321 typ host\r\n"
+        ans_sdp = "v=0\r\no=- 2 1 IN IP4 198.51.100.2\r\ns=-\r\nt=0 0\r\na=ice-ufrag:bbbb\r\na=ice-pwd:bbbbbbbbbbbbbbbbbbbbbb\r\na=fingerprint:sha-256 20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F:30:31:32:33:34:35:36:37:38:39:3A:3B:3C:3D:3E:3F\r\na=setup:active\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.2\r\na=candidate:1 1 udp 2122260223 198.51.100.2 54322 typ host\r\n"
+        relay = _TestRelay()
+        await relay.start()
+        cfg = NamespaceConfig("parity-py-retrust")
+        try:
+            for x_is_offerer in (True, False):
+                sec = RoomSecret.generate()
+                id_x = "0000000000000000000000000000001a" if x_is_offerer else "0000000000000000000000000000002b"
+                id_y = "0000000000000000000000000000002b" if x_is_offerer else "0000000000000000000000000000001a"
+                hub: dict[str, list] = {}
+
+                class _Adapter(RtcPeerAdapter):
+                    def __init__(self, owner: str, remote: str, cb):
+                        self.owner = owner
+                        self.remote = remote
+                        self.cb = cb
+                        self.entry = [False, cb, None]
+                        hub[f"{owner}->{remote}"] = self.entry
+
+                    def create_offer(self) -> None:
+                        if not self.entry[0]:
+                            self.cb.on_local_offer(offer_sdp)
+
+                    def create_answer(self, remote_sdp: str) -> None:
+                        if self.entry[0]:
+                            return
+                        other = hub.get(f"{self.remote}->{self.owner}")
+                        if other and not other[0]:
+                            self.entry[2] = other
+                            other[2] = self.entry
+                        self.cb.on_local_answer(ans_sdp)
+                        def _open(expected=other, key=f"{self.remote}->{self.owner}"):
+                            if self.entry[0]:
+                                return
+                            self.cb.on_dc_open()
+                            if expected and hub.get(key) is expected and not expected[0]:
+                                expected[1].on_dc_open()
+                        asyncio.get_running_loop().call_later(0.02, _open)
+
+                    def set_remote_answer(self, remote_sdp: str) -> None:
+                        pass
+
+                    def add_ice_candidate(self, candidate) -> None:
+                        pass
+
+                    def send_text(self, text: str) -> None:
+                        pass
+
+                    def send_binary(self, data: bytes) -> None:
+                        pass
+
+                    def close(self) -> None:
+                        if self.entry[0]:
+                            return
+                        self.entry[0] = True
+                        if hub.get(f"{self.owner}->{self.remote}") is self.entry:
+                            hub.pop(f"{self.owner}->{self.remote}", None)
+                        other = self.entry[2]
+                        self.entry[2] = None
+                        if other and not other[0]:
+                            def _close_peer(expected=other, key=f"{self.remote}->{self.owner}"):
+                                if hub.get(key) is expected and not expected[0]:
+                                    expected[1].on_dc_closed()
+                            try:
+                                asyncio.get_running_loop().call_later(0.005, _close_peer)
+                            except RuntimeError:
+                                pass
+
+                mk = lambda o: (lambda r, _l, _ro, _ir, cb: _Adapter(o, r, cb))
+                r_x = await Room.connect(RoomOptions(config=cfg, secret=sec, ws_url=relay.url, peer_id=id_x, ip_privacy="trusted_direct", has_turn_servers=False, rtc_factory=mk(id_x), allows_direct=lambda _p, _f: True))
+                r_y = await Room.connect(RoomOptions(config=cfg, secret=sec, ws_url=relay.url, peer_id=id_y, ip_privacy="trusted_direct", has_turn_servers=False, rtc_factory=mk(id_y), allows_direct=lambda _p, _f: True))
+                try:
+                    for r, other, want in ((r_x, id_y, "signaling"), (r_x, id_y, "direct_rtc"), (r_y, id_x, "signaling"), (r_y, id_x, "direct_rtc")):
+                        await _wait_for_event(r, lambda e, o=other, w=want: e.type == "peer_transport_changed" and e.peer_id == o and e.transport == w)
+                    await r_x.set_peer_direct_trust(id_y, False)
+                    await _wait_for_event(r_x, lambda e: e.type == "peer_transport_changed" and e.peer_id == id_y and e.transport == "signaling")
+                    await _wait_for_event(r_y, lambda e: e.type == "peer_transport_changed" and e.peer_id == id_x and e.transport == "signaling")
+                    await asyncio.sleep(0.7)
+                    await r_x.set_peer_direct_trust(id_y, True)
+                    await _wait_for_event(r_x, lambda e: e.type == "peer_transport_changed" and e.peer_id == id_y and e.transport == "direct_rtc")
+                    await _wait_for_event(r_y, lambda e: e.type == "peer_transport_changed" and e.peer_id == id_x and e.transport == "direct_rtc")
+                finally:
+                    await r_x.close()
+                    await r_y.close()
+                    sec.dispose()
+        finally:
+            cfg.dispose()
+            await relay.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
